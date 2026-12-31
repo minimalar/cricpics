@@ -5,8 +5,8 @@ from __future__ import annotations
 import html
 import logging
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
@@ -17,6 +17,7 @@ from handlers import (
     get_callback_dedup,
     get_collection_manager,
     get_dataset_manager,
+    get_settings,
 )
 from services.admin_manager import AdminStorageError
 from services.collection_manager import CollectionError
@@ -28,8 +29,14 @@ from utils.validators import ValidationError, normalize_format
 logger = logging.getLogger(__name__)
 
 
-def build_mycards_filter_keyboard(user_id: int, active_filter: str) -> InlineKeyboardMarkup:
-    """Build format filter buttons bound to a specific user's `/mycards` view."""
+def build_mycards_filter_keyboard(
+    user_id: int,
+    active_filter: str,
+    *,
+    webapp_url: str = "",
+    is_private_chat: bool = False,
+) -> InlineKeyboardMarkup:
+    """Build format filter buttons (and Web App button in DM) for `/mycards`."""
     items: list[tuple[str, str]] = [("all", "ALL")] + [
         (fmt, FORMAT_LABELS[fmt]) for fmt in SUPPORTED_FORMATS
     ]
@@ -40,13 +47,24 @@ def build_mycards_filter_keyboard(user_id: int, active_filter: str) -> InlineKey
         )
         for key, label in items
     ]
-    return InlineKeyboardMarkup([buttons[:3], buttons[3:]])
+    rows: list[list[InlineKeyboardButton]] = [buttons[:3], buttons[3:]]
+    if is_private_chat and webapp_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🃏 Open Visual Card Vault (Web App)",
+                    web_app=WebAppInfo(url=webapp_url),
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
 
 
 async def mycards_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Display all cricket cards owned by the requesting Telegram user."""
     message = update.effective_message
     user = update.effective_user
+    chat = getattr(update, "effective_chat", None)
     if message is None or user is None:
         return
 
@@ -66,6 +84,8 @@ async def mycards_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await message.reply_text("❌ Unable to load your card collection right now.")
         return
 
+    cfg = get_settings(context)
+    is_private = chat is not None and chat.type == ChatType.PRIVATE
     owner_label = user.full_name or (f"@{user.username}" if user.username else str(user.id))
     text = format_mycards_list(
         cards,
@@ -73,7 +93,12 @@ async def mycards_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         owner_label=owner_label,
     )
     active_key = selected_format or "all"
-    reply_markup = build_mycards_filter_keyboard(user.id, active_key)
+    reply_markup = build_mycards_filter_keyboard(
+        user.id,
+        active_key,
+        webapp_url=cfg.webapp_url,
+        is_private_chat=is_private,
+    )
 
     await message.reply_text(
         text,
@@ -129,6 +154,9 @@ async def mycards_filter_callback(
             await query.answer("Failed to load your cards.", show_alert=True)
             return
 
+        cfg = get_settings(context)
+        chat = getattr(message, "chat", None)
+        is_private = chat is not None and chat.type == ChatType.PRIVATE
         owner_label = clicker.full_name or (
             f"@{clicker.username}" if clicker.username else str(clicker.id)
         )
@@ -137,7 +165,12 @@ async def mycards_filter_callback(
             selected_format=selected_format,
             owner_label=owner_label,
         )
-        reply_markup = build_mycards_filter_keyboard(target_uid, filter_key)
+        reply_markup = build_mycards_filter_keyboard(
+            target_uid,
+            filter_key,
+            webapp_url=cfg.webapp_url,
+            is_private_chat=is_private,
+        )
 
         try:
             await query.edit_message_text(

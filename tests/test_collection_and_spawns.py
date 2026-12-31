@@ -181,6 +181,43 @@ async def test_flex_enforces_per_format_ownership_and_mycards_works(tmp_path: Pa
     assert steal_query.answer.call_args.kwargs.get("show_alert") is True
     ctx.bot.send_photo.assert_not_called()
 
+    # /mycards in DM includes WebApp button when webapp_url is set, and omits it in groups
+    ctx.bot_data["settings"] = Settings(
+        telegram_bot_token="123:TEST",
+        owner_id=owner_user.id,
+        webapp_url="https://cricpics.vercel.app/webapp",
+        datasets_dir=tmp_path,
+        user_cards_file=tmp_path / "user_cards.json",
+    )
+    ctx.args = []
+    dm_msg = SimpleNamespace(chat_id=owner_user.id, message_id=40, reply_text=AsyncMock())
+    await mycards_command(
+        SimpleNamespace(
+            effective_chat=SimpleNamespace(id=owner_user.id, type=ChatType.PRIVATE),
+            effective_message=dm_msg,
+            effective_user=owner_user,
+        ),
+        ctx,
+    )
+    dm_markup = dm_msg.reply_text.call_args.kwargs["reply_markup"]
+    assert any(
+        btn.web_app and btn.web_app.url == "https://cricpics.vercel.app/webapp"
+        for row in dm_markup.inline_keyboard
+        for btn in row
+    )
+
+    gc_msg = SimpleNamespace(chat_id=-1001, message_id=41, reply_text=AsyncMock())
+    await mycards_command(
+        SimpleNamespace(
+            effective_chat=SimpleNamespace(id=-1001, type=ChatType.SUPERGROUP),
+            effective_message=gc_msg,
+            effective_user=owner_user,
+        ),
+        ctx,
+    )
+    gc_markup = gc_msg.reply_text.call_args.kwargs["reply_markup"]
+    assert all(btn.web_app is None for row in gc_markup.inline_keyboard for btn in row)
+
     # /mycards displays owned card names & formats, and filter is locked to owner
     ctx.args = []
     my_msg = SimpleNamespace(chat_id=1, message_id=4, reply_text=AsyncMock())

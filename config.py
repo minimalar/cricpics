@@ -165,11 +165,21 @@ class Settings:
             ),
         )
 
+        raw_webapp = os.getenv("WEBAPP_URL", "").strip()
+        if not raw_webapp:
+            vercel_host = (
+                os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "").strip()
+                or os.getenv("VERCEL_URL", "").strip()
+            )
+            if vercel_host:
+                host_clean = vercel_host.removeprefix("https://").removeprefix("http://").rstrip("/")
+                raw_webapp = f"https://{host_clean}/webapp"
+
         return cls(
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             owner_id=_parse_optional_int_env("OWNER_ID"),
             telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
-            webapp_url=os.getenv("WEBAPP_URL", "").strip(),
+            webapp_url=raw_webapp,
             database_url=os.getenv("DATABASE_URL", "").strip(),
             admins_file=admins_file,
             user_cards_file=user_cards_file,

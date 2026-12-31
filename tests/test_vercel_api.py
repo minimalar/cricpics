@@ -73,3 +73,77 @@ async def test_webhook_secret_enforcement_and_webapp_html(monkeypatch: pytest.Mo
         )
         assert r_ok.status_code == 200
         assert r_ok.json() == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_webapp_collection_endpoint_and_vercel_url_autodetect(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from config import Settings
+    from services.collection_manager import CollectionManager
+    from services.dataset_manager import DatasetManager
+
+    monkeypatch.setenv("WEBAPP_URL", "")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "cricpics-bot.vercel.app")
+    cfg = Settings.from_env(tmp_path / "missing.env")
+    assert cfg.webapp_url == "https://cricpics-bot.vercel.app/webapp"
+
+    token = "123456:TESTTOKEN"
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", token)
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("DATASETS_DIR", str(tmp_path))
+    monkeypatch.setenv("USER_CARDS_FILE", str(tmp_path / "user_cards.json"))
+
+    dm = DatasetManager(datasets_dir=tmp_path)
+    dm.ensure_datasets_exist()
+    await dm.add_player(
+        "odi",
+        {
+            "name": "Virat Kohli",
+            "image": "https://raw.githubusercontent.com/minimalar/cricpics/main/players/vk.png",
+            "batting_positions": {
+                "1": 10,
+                "2": 75,
+                "3": 100,
+                "4": 85,
+                "5": 40,
+                "6": 10,
+                "7": 0,
+                "8": 0,
+            },
+            "bowling": {
+                "arm": "right-arm",
+                "styles": {
+                    "fast": 0,
+                    "fast-medium": 0,
+                    "medium": 10,
+                    "medium-fast": 0,
+                    "off-spin": 0,
+                    "leg-spin": 0,
+                    "left-arm orthodox": 0,
+                    "chinaman": 0,
+                },
+            },
+            "wicketkeeping": 0,
+            "fielding": 95,
+        },
+    )
+    cm = CollectionManager(cards_file=tmp_path / "user_cards.json")
+    cm.ensure_initialized()
+    await cm.grant_card(7074080974, "Virat Kohli", "odi", username="owner")
+
+    init_data = _make_init_data({"id": 7074080974, "first_name": "Owner"}, token)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        res = await client.post("/api/webapp/collection", json={"init_data": init_data})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["user_name"] == "Owner"
+        assert len(body["cards"]) == 1
+        card = body["cards"][0]
+        assert card["name"] == "Virat Kohli"
+        assert card["role"] == "Batter"
+        assert card["suitable_batting_positions"] == [2, 3, 4]
+        assert card["primary_batting_position"] == 3
+        assert "fielding" not in card
+        assert "100" not in json.dumps(card)
