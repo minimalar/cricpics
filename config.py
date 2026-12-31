@@ -1,0 +1,262 @@
+"""Application configuration and logging setup for the Cricket Player Database bot."""
+
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+
+SUPPORTED_FORMATS: tuple[str, ...] = ("odi", "test", "t20", "ipl")
+
+FORMAT_LABELS: dict[str, str] = {
+    "odi": "ODI",
+    "test": "TEST",
+    "t20": "T20",
+    "ipl": "IPL",
+}
+
+FORMAT_FILES: dict[str, str] = {
+    fmt: f"{fmt}_players.json" for fmt in SUPPORTED_FORMATS
+}
+
+BATTING_POSITIONS: tuple[str, ...] = ("1", "2", "3", "4", "5", "6", "7", "8")
+
+BOWLING_ARMS: tuple[str, ...] = ("right-arm", "left-arm")
+
+BOWLING_STYLE_KEYS: tuple[str, ...] = (
+    "fast",
+    "fast-medium",
+    "medium",
+    "medium-fast",
+    "off-spin",
+    "leg-spin",
+    "left-arm orthodox",
+    "chinaman",
+)
+
+
+def _parse_int_env(name: str, default: int, *, min_value: int = 0, max_value: int = 100) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Invalid integer for %s=%r; falling back to %d", name, raw, default
+        )
+        return default
+    if not (min_value <= value <= max_value):
+        logging.getLogger(__name__).warning(
+            "%s=%d outside [%d, %d]; falling back to %d",
+            name,
+            value,
+            min_value,
+            max_value,
+            default,
+        )
+        return default
+    return value
+
+
+def _parse_float_env(
+    name: str, default: float, *, min_value: float = 0.0, max_value: float = 1.0
+) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Invalid float for %s=%r; falling back to %.2f", name, raw, default
+        )
+        return default
+    if not (min_value <= value <= max_value):
+        logging.getLogger(__name__).warning(
+            "%s=%.2f outside [%.2f, %.2f]; falling back to %.2f",
+            name,
+            value,
+            min_value,
+            max_value,
+            default,
+        )
+        return default
+    return value
+
+
+def _parse_optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Ignoring non-numeric value for %s=%r", name, raw
+        )
+        return None
+
+
+@dataclass(frozen=True)
+class ThresholdConfig:
+    """Configurable suitability thresholds (0-100) for role & capability detection."""
+
+    batting_suitability: int = 60
+    bowling_suitability: int = 60
+    wicketkeeping_suitability: int = 60
+    fielding_suitability: int = 60
+    allrounder_balance_tolerance: int = 0
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Runtime configuration loaded from environment variables."""
+
+    telegram_bot_token: str = ""
+    owner_id: int | None = None
+    telegram_webhook_secret: str = ""
+    webapp_url: str = ""
+    database_url: str = ""
+    admins_file: Path = BASE_DIR / "admins.json"
+    user_cards_file: Path = BASE_DIR / "user_cards.json"
+    github_token: str = ""
+    github_owner: str = "minimalar"
+    github_repo: str = "cricpics"
+    github_branch: str = "main"
+    github_image_dir: str = "players"
+    datasets_dir: Path = BASE_DIR / "datasets"
+    thresholds: ThresholdConfig = field(default_factory=ThresholdConfig)
+    fuzzy_match_threshold: float = 0.62
+    max_search_suggestions: int = 5
+    user_spawn_threshold: int = 30
+    gc_spawn_threshold: int = 100
+    spawn_options_count: int = 4
+    spawn_timeout_seconds: int = 300
+    log_level: str = "INFO"
+
+    @classmethod
+    def from_env(cls, env_path: Path | None = None) -> "Settings":
+        """Load settings from `.env` (if present) and process environment variables."""
+        target_env = env_path or (BASE_DIR / ".env")
+        if target_env.exists():
+            load_dotenv(dotenv_path=target_env, override=False)
+
+        image_dir = os.getenv("GITHUB_IMAGE_DIR", "players").strip().strip("/")
+        datasets_raw = os.getenv("DATASETS_DIR", "").strip()
+        datasets_dir = Path(datasets_raw) if datasets_raw else (BASE_DIR / "datasets")
+        admins_raw = os.getenv("ADMINS_FILE", "").strip()
+        admins_file = Path(admins_raw) if admins_raw else (BASE_DIR / "admins.json")
+        cards_raw = os.getenv("USER_CARDS_FILE", "").strip()
+        user_cards_file = Path(cards_raw) if cards_raw else (BASE_DIR / "user_cards.json")
+
+        thresholds = ThresholdConfig(
+            batting_suitability=_parse_int_env("BATTING_SUITABILITY_THRESHOLD", 60),
+            bowling_suitability=_parse_int_env("BOWLING_SUITABILITY_THRESHOLD", 60),
+            wicketkeeping_suitability=_parse_int_env("WICKETKEEPING_SUITABILITY_THRESHOLD", 60),
+            fielding_suitability=_parse_int_env("FIELDING_SUITABILITY_THRESHOLD", 60),
+            allrounder_balance_tolerance=_parse_int_env(
+                "ALLROUNDER_BALANCE_TOLERANCE", 0, min_value=0, max_value=50
+            ),
+        )
+
+        return cls(
+            telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+            owner_id=_parse_optional_int_env("OWNER_ID"),
+            telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
+            webapp_url=os.getenv("WEBAPP_URL", "").strip(),
+            database_url=os.getenv("DATABASE_URL", "").strip(),
+            admins_file=admins_file,
+            user_cards_file=user_cards_file,
+            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+            github_owner=os.getenv("GITHUB_OWNER", "minimalar").strip() or "minimalar",
+            github_repo=os.getenv("GITHUB_REPO", "cricpics").strip() or "cricpics",
+            github_branch=os.getenv("GITHUB_BRANCH", "main").strip() or "main",
+            github_image_dir=image_dir,
+            datasets_dir=datasets_dir,
+            thresholds=thresholds,
+            fuzzy_match_threshold=_parse_float_env("FUZZY_MATCH_THRESHOLD", 0.62),
+            max_search_suggestions=_parse_int_env(
+                "MAX_SEARCH_SUGGESTIONS", 5, min_value=1, max_value=15
+            ),
+            user_spawn_threshold=_parse_int_env(
+                "USER_SPAWN_MESSAGE_THRESHOLD", 30, min_value=1, max_value=10000
+            ),
+            gc_spawn_threshold=_parse_int_env(
+                "GC_SPAWN_MESSAGE_THRESHOLD", 100, min_value=1, max_value=100000
+            ),
+            spawn_options_count=_parse_int_env(
+                "SPAWN_OPTIONS_COUNT", 4, min_value=2, max_value=6
+            ),
+            spawn_timeout_seconds=_parse_int_env(
+                "SPAWN_TIMEOUT_SECONDS", 300, min_value=30, max_value=86400
+            ),
+            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        )
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Ensure configured secret tokens are never emitted in log records."""
+
+    def __init__(self, secrets: tuple[str, ...]) -> None:
+        super().__init__()
+        self._secrets = tuple(s for s in secrets if s)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self._secrets:
+            return True
+        if isinstance(record.msg, str):
+            for secret in self._secrets:
+                if secret in record.msg:
+                    record.msg = record.msg.replace(secret, "[REDACTED]")
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: self._redact_value(v) for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(self._redact_value(v) for v in record.args)
+        return True
+
+    def _redact_value(self, value: object) -> object:
+        if isinstance(value, str):
+            for secret in self._secrets:
+                if secret in value:
+                    value = value.replace(secret, "[REDACTED]")
+        return value
+
+
+def configure_logging(app_settings: Settings | None = None) -> None:
+    """Configure application logging with secret redaction and quiet HTTP client logs."""
+    cfg = app_settings or settings
+    level = getattr(logging, cfg.log_level, logging.INFO)
+
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    secret_filter = SecretRedactingFilter(
+        (
+            cfg.telegram_bot_token,
+            cfg.github_token,
+            cfg.database_url,
+            cfg.telegram_webhook_secret,
+        )
+    )
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers:
+        handler.addFilter(secret_filter)
+
+    # Prevent httpx/httpcore from logging Telegram Bot API URLs containing the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+settings = Settings.from_env()

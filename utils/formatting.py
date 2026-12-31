@@ -1,0 +1,382 @@
+"""Telegram HTML formatting helpers for flex cards, menus, and rosters."""
+
+from __future__ import annotations
+
+import html
+from typing import Any
+
+from config import FORMAT_LABELS, SUPPORTED_FORMATS
+from services.role_detection import PlayerRoleAnalysis
+
+_TELEGRAM_TEXT_LIMIT = 4096
+
+ADDPLAYER_TEMPLATE = """Name: Virat Kohli
+Format: ODI
+
+Batting:
+1: 10
+2: 75
+3: 100
+4: 85
+5: 40
+6: 10
+7: 0
+8: 0
+
+Bowling Arm: Right-arm
+
+Bowling:
+Fast: 0
+Fast-Medium: 0
+Medium: 10
+Medium-Fast: 0
+Off-Spin: 0
+Leg-Spin: 0
+Left-Arm Orthodox: 0
+Chinaman: 0
+
+Wicketkeeping: 0
+Fielding: 95"""
+
+
+def format_welcome_message() -> str:
+    """Return the `/start` welcome message."""
+    return (
+        "<b>Cricket Player Database &amp; Flex Card Bot</b>\n\n"
+        "Explore player profiles, automatically detected roles, batting order "
+        "suitability, and bowling styles across formats "
+        "(<b>ODI</b>, <b>TEST</b>, <b>T20</b>, <b>IPL</b>).\n\n"
+        "<b>Available Commands:</b>\n"
+        "• <code>/flex &lt;player name&gt;</code> — View a flex card you own\n"
+        "• <code>/mycards</code> — View all cards you own\n"
+        "• <code>/win &lt;cricketer name&gt;</code> — Claim a group card drop\n"
+        "• <code>/players</code> — Browse all players in the database\n"
+        "• <code>/addplayer</code> / <code>/editplayer</code> / <code>/inspect</code> — Admin database tools\n"
+        "• <code>/givecard</code> / <code>/testspawn</code> — Admin testing tools\n"
+        "• <code>/promote</code> / <code>/demote</code> / <code>/admins</code> — Manage admins (owner)\n\n"
+        "<i>Example:</i> <code>/flex Virat Kohli</code>"
+    )
+
+
+def format_addplayer_guide() -> str:
+    """Return instructions and copyable caption template for `/addplayer`."""
+    escaped_tpl = html.escape(ADDPLAYER_TEMPLATE)
+    return (
+        "<b>Add a New Player (Admin Only)</b>\n\n"
+        "Send a <b>player photo</b> with a structured caption matching the template below "
+        "(all ratings from <b>0 to 100</b>). You can either include <code>/addplayer</code> "
+        "at the top of the photo caption, or send the photo with this caption next.\n\n"
+        "Use <code>/cancel</code> to abort.\n\n"
+        f"<pre>{escaped_tpl}</pre>"
+    )
+
+
+def format_editplayer_guide() -> str:
+    """Return concise guide and partial-update examples for `/editplayer`."""
+    stats_example = html.escape(
+        "/editplayer\n"
+        "Name: Virat Kohli\n"
+        "Format: ODI\n\n"
+        "Batting:\n"
+        "3: 98\n"
+        "4: 88\n\n"
+        "Fielding: 96"
+    )
+    image_example = html.escape(
+        "/editplayer\n"
+        "Name: Virat Kohli\n"
+        "Format: ODI"
+    )
+    return (
+        "<b>Edit an Existing Player (Admin Only)</b>\n\n"
+        "Include <b>Name</b>, <b>Format</b>, and only the fields you want to change "
+        "(or send a <b>new photo</b> with Name &amp; Format to swap the image).\n"
+        "You can send the update directly below or use <code>/cancel</code> to abort.\n\n"
+        "<b>1) Update specific stats (send as text):</b>\n"
+        f"<pre>{stats_example}</pre>\n\n"
+        "<b>2) Swap image only (send as photo caption, or with stats too):</b>\n"
+        f"<pre>{image_example}</pre>\n\n"
+        "<i>Optional fields:</i> <code>New Name</code>, <code>Batting:</code> (1–8), "
+        "<code>Bowling Arm</code>, <code>Bowling:</code> (styles), "
+        "<code>Wicketkeeping</code>, <code>Fielding</code>."
+    )
+
+
+def format_inspect_card(
+    player: dict[str, Any],
+    fmt: str,
+    analysis: PlayerRoleAnalysis,
+    *,
+    image_unavailable: bool = False,
+) -> str:
+    """Format full admin inspection view including all stored numeric ratings and image URL."""
+    name = html.escape(str(player.get("name", "Unknown Player")).strip().upper())
+    format_label = html.escape(FORMAT_LABELS.get(fmt.casefold(), fmt.upper()))
+    role_label = html.escape(analysis.role.upper())
+
+    bat = player.get("batting_positions", {})
+    bat_row1 = " | ".join(f"{p}: {bat.get(str(p), 0)}" for p in range(1, 5))
+    bat_row2 = " | ".join(f"{p}: {bat.get(str(p), 0)}" for p in range(5, 9))
+
+    suitable_pos = (
+        ", ".join(f"No. {p}" for p in analysis.suitable_batting_positions)
+        if analysis.suitable_batting_positions
+        else "Lower order"
+    )
+    primary_str = (
+        f" (Primary: No. {analysis.primary_batting_position})"
+        if analysis.primary_batting_position is not None
+        else ""
+    )
+
+    bowling = player.get("bowling", {})
+    arm_raw = str(bowling.get("arm", "right-arm")).strip()
+    arm_display = "Left-arm" if arm_raw.casefold() == "left-arm" else "Right-arm"
+    styles = bowling.get("styles", {})
+    style_row1 = (
+        f"Fast: {styles.get('fast', 0)} | Fast-Medium: {styles.get('fast-medium', 0)} | "
+        f"Medium: {styles.get('medium', 0)} | Medium-Fast: {styles.get('medium-fast', 0)}"
+    )
+    style_row2 = (
+        f"Off-Spin: {styles.get('off-spin', 0)} | Leg-Spin: {styles.get('leg-spin', 0)} | "
+        f"Left-Arm Orthodox: {styles.get('left-arm orthodox', 0)} | Chinaman: {styles.get('chinaman', 0)}"
+    )
+    suitable_bowl = (
+        ", ".join(html.escape(s) for s in analysis.suitable_bowling_styles)
+        if analysis.suitable_bowling_styles
+        else "None above threshold"
+    )
+
+    wk = player.get("wicketkeeping", 0)
+    fld = player.get("fielding", 0)
+    image_url = str(player.get("image", "")).strip()
+
+    lines = [
+        f"<b>INSPECT: {name}</b>",
+        f"<b>FORMAT:</b> {format_label} | <b>ROLE:</b> {role_label}",
+        "",
+        "<b>Batting Ratings (1–8):</b>",
+        f"<code>{bat_row1}</code>",
+        f"<code>{bat_row2}</code>",
+        f"<i>Suitable:</i> {suitable_pos}{primary_str}",
+        "",
+        f"<b>Bowling Arm:</b> {html.escape(arm_display)}",
+        f"<code>{style_row1}</code>",
+        f"<code>{style_row2}</code>",
+        f"<i>Suitable:</i> {suitable_bowl}",
+        "",
+        f"<b>Wicketkeeping:</b> {wk} | <b>Fielding:</b> {fld}",
+    ]
+
+    if image_url:
+        lines.append(f"<b>Image:</b> {html.escape(image_url)}")
+    if image_unavailable:
+        lines.append("<i>(Player image preview unavailable)</i>")
+
+    return "\n".join(lines)
+
+
+def format_flex_card(
+    player: dict[str, Any],
+    fmt: str,
+    analysis: PlayerRoleAnalysis,
+    *,
+    image_unavailable: bool = False,
+) -> str:
+    """Format a player's flex card cleanly without exposing any internal numeric ratings."""
+    name = html.escape(str(player.get("name", "Unknown Player")).strip().upper())
+    format_label = html.escape(FORMAT_LABELS.get(fmt.casefold(), fmt.upper()))
+    role_label = html.escape(analysis.role.upper())
+
+    lines: list[str] = [
+        f"<b>{name}</b>",
+        "",
+        f"<b>FORMAT:</b> {format_label}",
+        "",
+        f"<b>ROLE:</b> {role_label}",
+    ]
+
+    if analysis.suitable_batting_positions:
+        pos_str = " | ".join(f"No. {pos}" for pos in analysis.suitable_batting_positions)
+        if analysis.primary_batting_position is not None:
+            batting_block = (
+                "<b>BATTING POSITIONS:</b>\n"
+                f"{pos_str}\n"
+                f"Primary: No. {analysis.primary_batting_position}"
+            )
+        else:
+            batting_block = f"<b>BATTING POSITIONS:</b>\n{pos_str}"
+    else:
+        batting_block = "<b>BATTING POSITIONS:</b>\nLower order"
+
+    bowling_block: str | None = None
+    if analysis.suitable_bowling_styles:
+        styles_str = "\n".join(html.escape(s) for s in analysis.suitable_bowling_styles)
+        bowling_block = f"<b>BOWLING:</b>\n{styles_str}"
+
+    # Match Section 8 examples: specialist bowlers display BOWLING before BATTING POSITIONS.
+    is_pure_bowler = analysis.is_bowler and not analysis.is_batter and not analysis.is_wicketkeeper
+    if is_pure_bowler and bowling_block:
+        lines.extend(["", bowling_block, "", batting_block])
+    else:
+        lines.extend(["", batting_block])
+        if bowling_block:
+            lines.extend(["", bowling_block])
+
+    if image_unavailable:
+        lines.extend(["", "<i>(Player image unavailable)</i>"])
+
+    return "\n".join(lines)
+
+
+def format_players_list(
+    datasets: dict[str, list[dict[str, Any]]],
+    selected_format: str | None = None,
+) -> str:
+    """Format registered players across all formats or a specific format."""
+    formats_to_show = (
+        (selected_format,)
+        if selected_format and selected_format in SUPPORTED_FORMATS
+        else SUPPORTED_FORMATS
+    )
+
+    total_entries = sum(len(datasets.get(fmt, [])) for fmt in formats_to_show)
+    if total_entries == 0:
+        if selected_format:
+            label = FORMAT_LABELS.get(selected_format, selected_format.upper())
+            return (
+                f"<b>Registered Players — {html.escape(label)}</b>\n\n"
+                f"No players registered in <b>{html.escape(label)}</b> yet."
+            )
+        return (
+            "<b>Registered Players</b>\n\n"
+            "No players have been registered in any format yet.\n"
+            "Administrators can register players with <code>/addplayer</code>."
+        )
+
+    sections: list[str] = []
+    if selected_format:
+        header = f"<b>Registered Players — {html.escape(FORMAT_LABELS[selected_format])}</b>"
+    else:
+        unique_names = {
+            str(p.get("name", "")).strip().casefold()
+            for fmt in SUPPORTED_FORMATS
+            for p in datasets.get(fmt, [])
+            if str(p.get("name", "")).strip()
+        }
+        header = (
+            f"<b>Registered Players</b> ({len(unique_names)} unique, "
+            f"{total_entries} format records)"
+        )
+    sections.append(header)
+
+    for fmt in formats_to_show:
+        players = datasets.get(fmt, [])
+        label = FORMAT_LABELS.get(fmt, fmt.upper())
+        names = sorted(
+            {
+                str(p.get("name", "")).strip()
+                for p in players
+                if str(p.get("name", "")).strip()
+            },
+            key=str.casefold,
+        )
+        if not names:
+            sections.append(f"\n<b>{label} (0):</b>\n<i>None</i>")
+        else:
+            bullet_lines = [f"• {html.escape(name)}" for name in names]
+            sections.append(f"\n<b>{label} ({len(names)}):</b>\n" + "\n".join(bullet_lines))
+
+    message = "\n".join(sections)
+    if len(message) <= _TELEGRAM_TEXT_LIMIT:
+        return message
+
+    # Truncate cleanly if a format grows very large while staying valid HTML.
+    lines = message.splitlines()
+    truncated: list[str] = []
+    current_len = 0
+    suffix = "\n\n<i>…list truncated due to Telegram message size limit. Filter by format for more.</i>"
+    budget = _TELEGRAM_TEXT_LIMIT - len(suffix)
+    for line in lines:
+        if current_len + len(line) + 1 > budget:
+            break
+        truncated.append(line)
+        current_len += len(line) + 1
+    return "\n".join(truncated) + suffix
+
+
+def format_mycards_list(
+    cards: list[dict[str, Any]],
+    *,
+    selected_format: str | None = None,
+    owner_label: str | None = None,
+) -> str:
+    """Format a user's owned cricket cards grouped cleanly without exposing ratings."""
+    filtered = (
+        [c for c in cards if str(c.get("format", "")).casefold() == selected_format]
+        if selected_format and selected_format in SUPPORTED_FORMATS
+        else list(cards)
+    )
+
+    title_who = f" — {html.escape(owner_label)}" if owner_label else ""
+    if not filtered:
+        if selected_format:
+            fmt_label = FORMAT_LABELS.get(selected_format, selected_format.upper())
+            return (
+                f"<b>My Cards{title_who} ({html.escape(fmt_label)})</b>\n\n"
+                f"You don't own any <b>{html.escape(fmt_label)}</b> cards yet."
+            )
+        return (
+            f"<b>My Cards{title_who}</b>\n\n"
+            "You don't own any cricket cards yet.\n"
+            "Chat in groups to trigger spawns (every 30 of your messages or 100 group messages) "
+            "and claim drops!"
+        )
+
+    grouped: dict[str, list[tuple[str, int]]] = {}
+    total_copies = 0
+    for card in filtered:
+        name = str(card.get("name", "Unknown")).strip()
+        fmt = str(card.get("format", "")).casefold()
+        count = max(1, int(card.get("count", 1)))
+        total_copies += count
+        grouped.setdefault(name, []).append((fmt, count))
+
+    unique_players = len(grouped)
+    unique_cards = len(filtered)
+    if selected_format:
+        fmt_label = FORMAT_LABELS.get(selected_format, selected_format.upper())
+        header = (
+            f"<b>My Cards{title_who} — {html.escape(fmt_label)}</b> "
+            f"({unique_cards} cards, {total_copies} total)"
+        )
+    else:
+        header = (
+            f"<b>My Cards{title_who}</b> "
+            f"({unique_players} players, {unique_cards} cards, {total_copies} total)"
+        )
+
+    lines = [header, ""]
+    for name in sorted(grouped, key=str.casefold):
+        fmt_parts = []
+        for fmt, count in grouped[name]:
+            label = FORMAT_LABELS.get(fmt, fmt.upper())
+            fmt_parts.append(f"{label} ×{count}" if count > 1 else label)
+        lines.append(f"• <b>{html.escape(name)}</b> — {', '.join(fmt_parts)}")
+
+    lines.extend(["", "<i>Tip:</i> Use <code>/flex &lt;player name&gt;</code> to view your card."])
+
+    message = "\n".join(lines)
+    if len(message) <= _TELEGRAM_TEXT_LIMIT:
+        return message
+
+    out_lines: list[str] = []
+    budget = _TELEGRAM_TEXT_LIMIT - 120
+    size = 0
+    for line in lines:
+        if size + len(line) + 1 > budget:
+            break
+        out_lines.append(line)
+        size += len(line) + 1
+    out_lines.append("\n<i>…list truncated. Filter by format to view more.</i>")
+    return "\n".join(out_lines)

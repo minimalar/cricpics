@@ -1,0 +1,188 @@
+"""Telegram command and callback handlers with shared runtime helpers."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
+from telegram import CallbackQuery
+from telegram.ext import ContextTypes
+
+from config import Settings, settings
+from services.admin_manager import AdminManager
+from services.collection_manager import CollectionManager
+from services.database import PostgresDatabase
+from services.dataset_manager import DatasetManager
+from services.github_upload import GitHubUploader
+from services.spawn_manager import SpawnManager
+
+
+class CallbackDeduplicator:
+    """Prevents duplicate callback query processing and rapid double-tap races."""
+
+    def __init__(self, max_entries: int = 5000) -> None:
+        self._max_entries = max_entries
+        self._seen_query_ids: OrderedDict[str, None] = OrderedDict()
+        self._processed_actions: OrderedDict[tuple[int, int, str], None] = OrderedDict()
+        self._message_locks: OrderedDict[tuple[int, int], asyncio.Lock] = OrderedDict()
+        self._guard_lock = asyncio.Lock()
+
+    async def register_query_id(self, query_id: str) -> bool:
+        """Return True if `query_id` is new; False if it was already seen."""
+        async with self._guard_lock:
+            if query_id in self._seen_query_ids:
+                return False
+            self._seen_query_ids[query_id] = None
+            while len(self._seen_query_ids) > self._max_entries:
+                self._seen_query_ids.popitem(last=False)
+            return True
+
+    async def _get_message_lock(self, chat_id: int, message_id: int) -> asyncio.Lock:
+        key = (chat_id, message_id)
+        async with self._guard_lock:
+            lock = self._message_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._message_locks[key] = lock
+            else:
+                self._message_locks.move_to_end(key)
+            while len(self._message_locks) > self._max_entries:
+                oldest_key, oldest_lock = next(iter(self._message_locks.items()))
+                if oldest_lock.locked():
+                    break
+                self._message_locks.pop(oldest_key)
+            return lock
+
+    @asynccontextmanager
+    async def lock_message(self, chat_id: int, message_id: int) -> AsyncIterator[None]:
+        """Serialize callback handling for a specific Telegram message."""
+        lock = await self._get_message_lock(chat_id, message_id)
+        async with lock:
+            yield
+
+    async def is_action_processed(
+        self, chat_id: int, message_id: int, data: str
+    ) -> bool:
+        """Check whether `(chat_id, message_id, data)` was already handled."""
+        async with self._guard_lock:
+            return (chat_id, message_id, data) in self._processed_actions
+
+    async def mark_action_processed(
+        self, chat_id: int, message_id: int, data: str
+    ) -> None:
+        """Record `(chat_id, message_id, data)` as completed."""
+        key = (chat_id, message_id, data)
+        async with self._guard_lock:
+            self._processed_actions[key] = None
+            self._processed_actions.move_to_end(key)
+            while len(self._processed_actions) > self._max_entries:
+                self._processed_actions.popitem(last=False)
+
+
+def button_already_marked(query: CallbackQuery) -> bool:
+    """Inspect inline keyboard on the message to see if the pressed button already shows `✓ `."""
+    message = query.message
+    data = query.data
+    if not message or not data or not getattr(message, "reply_markup", None):
+        return False
+    for row in message.reply_markup.inline_keyboard:
+        for button in row:
+            if button.callback_data == data and button.text.startswith("✓ "):
+                return True
+    return False
+
+
+def get_settings(context: ContextTypes.DEFAULT_TYPE) -> Settings:
+    """Retrieve `Settings` from bot_data or fall back to module defaults."""
+    cfg = context.bot_data.get("settings")
+    if cfg is not None:
+        return cfg
+    return settings
+
+
+def get_database(context: ContextTypes.DEFAULT_TYPE) -> PostgresDatabase | None:
+    """Retrieve shared `PostgresDatabase` from bot_data or lazily create when DATABASE_URL is set."""
+    db = context.bot_data.get("database")
+    if db is not None:
+        return db
+    cfg = get_settings(context)
+    if cfg.database_url:
+        db = PostgresDatabase(cfg.database_url)
+        db.ensure_schema()
+        context.bot_data["database"] = db
+        return db
+    return None
+
+
+def get_dataset_manager(context: ContextTypes.DEFAULT_TYPE) -> DatasetManager:
+    """Retrieve shared `DatasetManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("dataset_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
+        manager.ensure_datasets_exist()
+        context.bot_data["dataset_manager"] = manager
+    return manager
+
+
+def get_github_uploader(context: ContextTypes.DEFAULT_TYPE) -> GitHubUploader:
+    """Retrieve shared `GitHubUploader` from bot_data or lazily initialize one."""
+    uploader = context.bot_data.get("github_uploader")
+    if uploader is None:
+        cfg = get_settings(context)
+        uploader = GitHubUploader(app_settings=cfg)
+        context.bot_data["github_uploader"] = uploader
+    return uploader
+
+
+def get_callback_dedup(context: ContextTypes.DEFAULT_TYPE) -> CallbackDeduplicator:
+    """Retrieve shared `CallbackDeduplicator` from bot_data."""
+    dedup = context.bot_data.get("callback_dedup")
+    if dedup is None:
+        dedup = CallbackDeduplicator()
+        context.bot_data["callback_dedup"] = dedup
+    return dedup
+
+
+def get_admin_manager(context: ContextTypes.DEFAULT_TYPE) -> AdminManager:
+    """Retrieve shared `AdminManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("admin_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = AdminManager(owner_id=cfg.owner_id, admins_file=cfg.admins_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["admin_manager"] = manager
+    return manager
+
+
+def get_collection_manager(context: ContextTypes.DEFAULT_TYPE) -> CollectionManager:
+    """Retrieve shared `CollectionManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("collection_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["collection_manager"] = manager
+    return manager
+
+
+def get_spawn_manager(context: ContextTypes.DEFAULT_TYPE) -> SpawnManager:
+    """Retrieve shared `SpawnManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("spawn_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = SpawnManager(
+            user_threshold=cfg.user_spawn_threshold,
+            gc_threshold=cfg.gc_spawn_threshold,
+            options_count=cfg.spawn_options_count,
+            spawn_timeout_seconds=cfg.spawn_timeout_seconds,
+            db=db,
+        )
+        context.bot_data["spawn_manager"] = manager
+    return manager
