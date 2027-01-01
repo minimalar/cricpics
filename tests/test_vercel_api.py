@@ -57,6 +57,10 @@ async def test_webhook_secret_enforcement_and_webapp_html(monkeypatch: pytest.Mo
         assert r_health.status_code == 200
         assert r_health.json()["status"] == "ok"
 
+        r_root = await client.get("/")
+        assert r_root.status_code == 200
+        assert "telegram-web-app.js" in r_root.text
+
         r_webapp = await client.get("/webapp")
         assert r_webapp.status_code == 200
         assert "telegram-web-app.js" in r_webapp.text

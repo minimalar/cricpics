@@ -78,6 +78,13 @@ cricbot/
    - Optional: `WEBAPP_URL=https://<your-wispbyte-domain>/webapp` (when `SERVER_PORT` or `PORT` is allocated by Wispbyte, `main.py` automatically serves `/webapp` and `/api/health` on `0.0.0.0:$SERVER_PORT` alongside Telegram polling).
 4. Start the server — no webhook setup is required!
 
+## Hybrid Deployment (Web on Vercel + Bot on Wispbyte)
+
+Because both Vercel and Wispbyte connect to the same **Aiven PostgreSQL** database (`players`, `bot_admins`, `user_cards`, and spawn tables):
+1. Deploy `minimalar/cricpics` on **Vercel** for the Web App (`/`, `/webapp`, `/api/health`, `/api/webapp/collection`) with `TELEGRAM_BOT_TOKEN` and `DATABASE_URL` in Vercel Environment Variables.
+2. Run `main.py` on **Wispbyte** for the Telegram bot (polling) with all env vars + `WEBAPP_URL=https://<your-vercel-app>.vercel.app/webapp`.
+3. Cards won in Telegram groups on Wispbyte immediately appear in the Vercel Card Vault Web App.
+
 ## Deploying on Vercel (Webhook + Telegram Web App)
 
 1. Push the repository to GitHub (`.env` stays excluded by `.gitignore`).

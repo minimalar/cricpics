@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from services.collection_manager import CollectionManager
 from services.database import DatabaseError, PostgresDatabase
 from services.dataset_manager import DatasetManager
 from services.role_detection import analyze_player
+from utils.validators import canonical_name_key
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +109,6 @@ class WebAppAuthRequest(BaseModel):
 app = FastAPI(title="Cricket Player Database Bot API", version="1.0.0")
 
 
-@app.get("/")
 @app.get("/api/health")
 async def health_check() -> JSONResponse:
     """Verify deployment health and PostgreSQL connectivity."""
@@ -128,6 +129,7 @@ async def health_check() -> JSONResponse:
         content={
             "status": "ok",
             "service": "cricket-player-db-bot",
+            "storage": "postgresql" if db is not None else "json_fallback",
             "database": db_status,
             "webhook_endpoint": "/api/webhook",
             "webapp_endpoint": "/webapp",
@@ -781,6 +783,7 @@ _WEBAPP_HTML = """<!doctype html>
 """
 
 
+@app.get("/", response_class=HTMLResponse)
 @app.get("/webapp", response_class=HTMLResponse)
 async def webapp_page() -> HTMLResponse:
     """Serve the Telegram Mini App frontend."""
@@ -799,6 +802,11 @@ async def webapp_collection(body: WebAppAuthRequest) -> JSONResponse:
     user_id = int(user_obj["id"])
     user_name = str(user_obj.get("first_name") or user_obj.get("username") or "").strip()
     db = _get_db(cfg)
+    if db is None and os.getenv("VERCEL"):
+        raise HTTPException(
+            status_code=500,
+            detail="DATABASE_URL is not configured in Vercel Environment Variables.",
+        )
     collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
 
@@ -809,8 +817,13 @@ async def webapp_collection(body: WebAppAuthRequest) -> JSONResponse:
     for card in owned_cards:
         fmt = str(card.get("format", "")).casefold()
         name = str(card.get("name", "")).strip()
+        target_key = canonical_name_key(name)
         record = next(
-            (p for p in datasets.get(fmt, []) if p.get("name", "").casefold() == name.casefold()),
+            (
+                p
+                for p in datasets.get(fmt, [])
+                if canonical_name_key(str(p.get("name", ""))) == target_key
+            ),
             None,
         )
         if record:
