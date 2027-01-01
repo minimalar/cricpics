@@ -122,6 +122,7 @@ class Settings:
     owner_id: int | None = None
     telegram_webhook_secret: str = ""
     webapp_url: str = ""
+    web_port: int | None = None
     database_url: str = ""
     admins_file: Path = BASE_DIR / "admins.json"
     user_cards_file: Path = BASE_DIR / "user_cards.json"
@@ -175,11 +176,28 @@ class Settings:
                 host_clean = vercel_host.removeprefix("https://").removeprefix("http://").rstrip("/")
                 raw_webapp = f"https://{host_clean}/webapp"
 
+        raw_port = (
+            os.getenv("WEB_PORT", "").strip()
+            or os.getenv("SERVER_PORT", "").strip()
+            or os.getenv("PORT", "").strip()
+        )
+        web_port: int | None = None
+        if raw_port:
+            try:
+                parsed_port = int(raw_port)
+                if 1 <= parsed_port <= 65535:
+                    web_port = parsed_port
+            except ValueError:
+                logging.getLogger(__name__).warning(
+                    "Ignoring invalid port env value: %r", raw_port
+                )
+
         return cls(
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             owner_id=_parse_optional_int_env("OWNER_ID"),
             telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
             webapp_url=raw_webapp,
+            web_port=web_port,
             database_url=os.getenv("DATABASE_URL", "").strip(),
             admins_file=admins_file,
             user_cards_file=user_cards_file,

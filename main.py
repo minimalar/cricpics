@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import signal
 import sys
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, MenuButtonDefault, MenuButtonWebApp, Update, WebAppInfo
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -71,8 +73,21 @@ BOT_COMMANDS: tuple[BotCommand, ...] = (
 
 
 async def _post_init(application: Application) -> None:
-    """Publish Telegram bot slash command descriptions once startup succeeds."""
+    """Publish Telegram bot slash commands and optional Web App menu button."""
     await application.bot.set_my_commands(list(BOT_COMMANDS))
+    cfg = application.bot_data.get("settings")
+    webapp_url = cfg.webapp_url if isinstance(cfg, Settings) else ""
+    try:
+        if webapp_url.startswith("https://"):
+            await application.bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Card Vault", web_app=WebAppInfo(url=webapp_url)
+                )
+            )
+        else:
+            await application.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    except Exception as exc:
+        logger.warning("Could not update chat menu button: %s", exc)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -218,8 +233,79 @@ def build_application(
     return application
 
 
+async def _run_polling_and_web(application: Application, cfg: Settings) -> None:
+    """Run Telegram long polling and the FastAPI Web App server together in one process."""
+    import uvicorn
+
+    from api.index import app as fastapi_app
+    from api.index import set_shared_db
+
+    assert cfg.web_port is not None
+    active_db = application.bot_data.get("database")
+    if isinstance(active_db, PostgresDatabase):
+        set_shared_db(active_db)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    uvi_config = uvicorn.Config(
+        fastapi_app,
+        host="0.0.0.0",
+        port=cfg.web_port,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(uvi_config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    async def _serve_web() -> None:
+        try:
+            await server.serve()
+        except (OSError, SystemExit) as exc:
+            logger.warning(
+                "Web server could not bind port %d (%s); bot polling continues normally.",
+                cfg.web_port,
+                exc,
+            )
+
+    web_task: asyncio.Task[None] | None = None
+    async with application:
+        await _post_init(application)
+        await application.start()
+        try:
+            assert application.updater is not None
+            await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+
+            web_task = asyncio.create_task(_serve_web())
+            logger.info(
+                "Web server active on 0.0.0.0:%d (/webapp, /api/health)",
+                cfg.web_port,
+            )
+
+            try:
+                await stop_event.wait()
+            except asyncio.CancelledError:
+                pass
+        finally:
+            server.should_exit = True
+            if web_task is not None:
+                try:
+                    await asyncio.wait_for(web_task, timeout=5.0)
+                except (asyncio.TimeoutError, Exception):
+                    web_task.cancel()
+            if application.updater is not None and application.updater.running:
+                await application.updater.stop()
+            if application.running:
+                await application.stop()
+
+
 def main() -> int:
-    """Initialize logging, build the bot application, and start polling."""
+    """Initialize logging, build the bot application, and start polling (+ optional web UI)."""
     configure_logging(settings)
 
     try:
@@ -239,14 +325,21 @@ def main() -> int:
 
     storage_label = "postgresql" if settings.database_url else str(settings.datasets_dir)
     logger.info(
-        "Starting Cricket Player Database Bot (storage=%s, repo=%s/%s@%s)",
+        "Starting Cricket Player Database Bot (storage=%s, repo=%s/%s@%s, web_port=%s)",
         storage_label,
         settings.github_owner,
         settings.github_repo,
         settings.github_branch,
+        settings.web_port,
     )
     try:
-        application.run_polling(allowed_updates=Update.ALL_TYPES)
+        if settings.web_port is not None:
+            try:
+                asyncio.run(_run_polling_and_web(application, settings))
+            except KeyboardInterrupt:
+                logger.info("Bot stopped by interrupt signal.")
+        else:
+            application.run_polling(allowed_updates=Update.ALL_TYPES)
     finally:
         active_db = application.bot_data.get("database")
         if isinstance(active_db, PostgresDatabase):

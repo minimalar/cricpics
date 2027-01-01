@@ -64,6 +64,20 @@ cricbot/
    python main.py
    ```
 
+## Deploying on Wispbyte (Recommended — Polling + Built-in Web App)
+
+1. Connect/clone `minimalar/cricpics` (or upload all files except `.env` / `__pycache__`).
+2. In Wispbyte **Startup** tab:
+   - Set **Startup File** to `main.py`
+   - Ensure `requirements.txt` installation is enabled (Wispbyte installs dependencies automatically on boot).
+3. Upload your `.env` in **Files** (or add the variables in **Startup / Environment**):
+   - `TELEGRAM_BOT_TOKEN`
+   - `OWNER_ID` (`7074080974`)
+   - `DATABASE_URL` (your Aiven `postgres://...?sslmode=require` URI)
+   - `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BRANCH`, `GITHUB_IMAGE_DIR`
+   - Optional: `WEBAPP_URL=https://<your-wispbyte-domain>/webapp` (when `SERVER_PORT` or `PORT` is allocated by Wispbyte, `main.py` automatically serves `/webapp` and `/api/health` on `0.0.0.0:$SERVER_PORT` alongside Telegram polling).
+4. Start the server — no webhook setup is required!
+
 ## Deploying on Vercel (Webhook + Telegram Web App)
 
 1. Push the repository to GitHub (`.env` stays excluded by `.gitignore`).

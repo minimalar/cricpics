@@ -37,6 +37,13 @@ _db_instance: PostgresDatabase | None = None
 _loop_apps: dict[int, tuple[str, Any]] = {}
 
 
+def set_shared_db(db: PostgresDatabase | None) -> None:
+    """Allow `main.py` (Wispbyte/polling+web) to share its PostgresDatabase pool with FastAPI."""
+    global _db_instance
+    if db is not None:
+        _db_instance = db
+
+
 def _get_db(cfg: Settings) -> PostgresDatabase | None:
     global _db_instance
     if not cfg.database_url:

@@ -147,3 +147,23 @@ async def test_webapp_collection_endpoint_and_vercel_url_autodetect(
         assert card["primary_batting_position"] == 3
         assert "fielding" not in card
         assert "100" not in json.dumps(card)
+
+
+def test_wispbyte_server_port_config_resolution(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from config import Settings
+
+    monkeypatch.setenv("WEB_PORT", "")
+    monkeypatch.setenv("SERVER_PORT", "25580")
+    monkeypatch.setenv("PORT", "8080")
+    cfg = Settings.from_env(tmp_path / "missing.env")
+    assert cfg.web_port == 25580
+
+    monkeypatch.setenv("WEB_PORT", "9090")
+    cfg_override = Settings.from_env(tmp_path / "missing.env")
+    assert cfg_override.web_port == 9090
+
+    monkeypatch.setenv("WEB_PORT", "")
+    monkeypatch.setenv("SERVER_PORT", "")
+    monkeypatch.setenv("PORT", "")
+    cfg_none = Settings.from_env(tmp_path / "missing.env")
+    assert cfg_none.web_port is None
