@@ -18,10 +18,11 @@ cricbot/
 │   ├── t20_players.json
 │   └── ipl_players.json
 ├── api/
-│   └── index.py            # Vercel serverless FastAPI webhook + Mini App
+│   └── index.py            # FastAPI Web App + Telegram webhook
 ├── scripts/
 │   ├── migrate_json_to_postgres.py
 │   └── set_webhook.py
+├── render.yaml             # Render Web Service blueprint
 ├── vercel.json
 ├── handlers/
 │   ├── start.py
@@ -64,7 +65,26 @@ cricbot/
    python main.py
    ```
 
-## Deploying on Wispbyte (Recommended — Polling + Built-in Web App)
+## Deploying Both Bot & Web App on Render (Recommended)
+
+Render runs **both the Telegram Bot and the Card Vault Web App together in one Web Service** using `render.yaml` (`python main.py`), with automatic webhook registration and auto-wakeup on incoming Telegram messages even on Render's free tier:
+
+1. In [render.com](https://render.com), click **New → Blueprint** (or **New → Web Service**) and select **`minimalar/cricpics`** (`main`).
+   - Build Command: `pip install -r requirements.txt`
+   - Start Command: `python main.py`
+   - Health Check Path: `/api/health`
+2. Set your secret Environment Variables in Render:
+   - `TELEGRAM_BOT_TOKEN`
+   - `OWNER_ID` (`7074080974`)
+   - `DATABASE_URL` (your Aiven `postgres://...?sslmode=require` URI)
+   - `GITHUB_TOKEN`
+   - *(Auto-configured via `render.yaml` or defaults: `BOT_MODE=webhook`, `GITHUB_OWNER=minimalar`, `GITHUB_REPO=cricpics`, `GITHUB_BRANCH=main`, `GITHUB_IMAGE_DIR=players`, `TELEGRAM_WEBHOOK_SECRET`)*
+3. Deploy — Render automatically injects `RENDER_EXTERNAL_URL` and `PORT`, so on startup the app:
+   - Binds `0.0.0.0:$PORT` serving `/` & `/webapp` (Card Vault Mini App) and `/api/health`
+   - Registers `https://<your-service>.onrender.com/api/webhook` automatically
+   - Sets the bot's **Card Vault** Web App menu button to `https://<your-service>.onrender.com/webapp`
+
+## Deploying on Wispbyte (Polling + Built-in Web App)
 
 1. Connect/clone `minimalar/cricpics` (or upload all files except `.env` / `__pycache__`).
 2. In Wispbyte **Startup** tab:

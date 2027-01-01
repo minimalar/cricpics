@@ -802,10 +802,10 @@ async def webapp_collection(body: WebAppAuthRequest) -> JSONResponse:
     user_id = int(user_obj["id"])
     user_name = str(user_obj.get("first_name") or user_obj.get("username") or "").strip()
     db = _get_db(cfg)
-    if db is None and os.getenv("VERCEL"):
+    if db is None and (os.getenv("VERCEL") or os.getenv("RENDER")):
         raise HTTPException(
             status_code=500,
-            detail="DATABASE_URL is not configured in Vercel Environment Variables.",
+            detail="DATABASE_URL is not configured in hosting Environment Variables.",
         )
     collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)

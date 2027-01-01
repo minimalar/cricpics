@@ -122,6 +122,8 @@ class Settings:
     owner_id: int | None = None
     telegram_webhook_secret: str = ""
     webapp_url: str = ""
+    render_external_url: str = ""
+    bot_mode: str = "auto"
     web_port: int | None = None
     database_url: str = ""
     admins_file: Path = BASE_DIR / "admins.json"
@@ -140,6 +142,16 @@ class Settings:
     spawn_options_count: int = 4
     spawn_timeout_seconds: int = 300
     log_level: str = "INFO"
+
+    @property
+    def effective_bot_mode(self) -> str:
+        """Resolve whether the bot should run in `'webhook'` or `'polling'` mode."""
+        mode = self.bot_mode.strip().casefold()
+        if mode in {"webhook", "polling"}:
+            return mode
+        if self.render_external_url and self.web_port is not None:
+            return "webhook"
+        return "polling"
 
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "Settings":
@@ -166,15 +178,26 @@ class Settings:
             ),
         )
 
+        render_external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
         raw_webapp = os.getenv("WEBAPP_URL", "").strip()
         if not raw_webapp:
-            vercel_host = (
-                os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "").strip()
-                or os.getenv("VERCEL_URL", "").strip()
-            )
-            if vercel_host:
-                host_clean = vercel_host.removeprefix("https://").removeprefix("http://").rstrip("/")
-                raw_webapp = f"https://{host_clean}/webapp"
+            if render_external_url:
+                raw_webapp = f"{render_external_url}/webapp"
+            else:
+                vercel_host = (
+                    os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "").strip()
+                    or os.getenv("VERCEL_URL", "").strip()
+                )
+                if vercel_host:
+                    host_clean = (
+                        vercel_host.removeprefix("https://")
+                        .removeprefix("http://")
+                        .rstrip("/")
+                    )
+                    raw_webapp = f"https://{host_clean}/webapp"
+
+        raw_mode = os.getenv("BOT_MODE", "auto").strip().casefold()
+        bot_mode = raw_mode if raw_mode in {"auto", "polling", "webhook"} else "auto"
 
         raw_port = (
             os.getenv("WEB_PORT", "").strip()
@@ -197,6 +220,8 @@ class Settings:
             owner_id=_parse_optional_int_env("OWNER_ID"),
             telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip(),
             webapp_url=raw_webapp,
+            render_external_url=render_external_url,
+            bot_mode=bot_mode,
             web_port=web_port,
             database_url=os.getenv("DATABASE_URL", "").strip(),
             admins_file=admins_file,

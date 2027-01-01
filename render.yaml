@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: cricbot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: BOT_MODE
+        value: webhook
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_OWNER
+        value: minimalar
+      - key: GITHUB_REPO
+        value: cricpics
+      - key: GITHUB_BRANCH
+        value: main
+      - key: GITHUB_IMAGE_DIR
+        value: players
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true

@@ -171,3 +171,25 @@ def test_wispbyte_server_port_config_resolution(tmp_path, monkeypatch: pytest.Mo
     monkeypatch.setenv("PORT", "")
     cfg_none = Settings.from_env(tmp_path / "missing.env")
     assert cfg_none.web_port is None
+    assert cfg_none.effective_bot_mode == "polling"
+
+
+def test_render_auto_config_and_effective_bot_mode(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from config import Settings
+
+    monkeypatch.setenv("WEBAPP_URL", "")
+    monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "")
+    monkeypatch.setenv("VERCEL_URL", "")
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://cricbot-live.onrender.com/")
+    monkeypatch.setenv("BOT_MODE", "auto")
+    monkeypatch.setenv("PORT", "10000")
+
+    cfg = Settings.from_env(tmp_path / "missing.env")
+    assert cfg.render_external_url == "https://cricbot-live.onrender.com"
+    assert cfg.webapp_url == "https://cricbot-live.onrender.com/webapp"
+    assert cfg.web_port == 10000
+    assert cfg.effective_bot_mode == "webhook"
+
+    monkeypatch.setenv("BOT_MODE", "polling")
+    cfg_poll = Settings.from_env(tmp_path / "missing.env")
+    assert cfg_poll.effective_bot_mode == "polling"

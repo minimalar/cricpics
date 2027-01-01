@@ -7,7 +7,7 @@ import logging
 import signal
 import sys
 
-from telegram import BotCommand, MenuButtonDefault, MenuButtonWebApp, Update, WebAppInfo
+from telegram import Bot, BotCommand, MenuButtonDefault, MenuButtonWebApp, Update, WebAppInfo
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -304,14 +304,127 @@ async def _run_polling_and_web(application: Application, cfg: Settings) -> None:
                 await application.stop()
 
 
-def main() -> int:
-    """Initialize logging, build the bot application, and start polling (+ optional web UI)."""
-    configure_logging(settings)
+async def _configure_webhook_on_boot(cfg: Settings) -> None:
+    """Register Telegram webhook, slash commands, and Card Vault button once server starts."""
+    await asyncio.sleep(1.0)
+    base_url = cfg.render_external_url.rstrip("/")
+    if not base_url and cfg.webapp_url.endswith("/webapp"):
+        base_url = cfg.webapp_url[: -len("/webapp")].rstrip("/")
+
+    if not base_url:
+        logger.warning(
+            "BOT_MODE=webhook active without RENDER_EXTERNAL_URL or WEBAPP_URL; "
+            "skipping automatic set_webhook."
+        )
+        return
+
+    webhook_url = f"{base_url}/api/webhook"
+    for attempt in range(3):
+        try:
+            async with Bot(token=cfg.telegram_bot_token) as bot:
+                await bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=cfg.telegram_webhook_secret or None,
+                    drop_pending_updates=False,
+                )
+                await bot.set_my_commands(list(BOT_COMMANDS))
+                if cfg.webapp_url.startswith("https://"):
+                    await bot.set_chat_menu_button(
+                        menu_button=MenuButtonWebApp(
+                            text="Card Vault", web_app=WebAppInfo(url=cfg.webapp_url)
+                        )
+                    )
+            logger.info(
+                "Registered Telegram webhook=%s, webapp=%s",
+                webhook_url,
+                cfg.webapp_url or "disabled",
+            )
+            return
+        except Exception as exc:
+            logger.warning(
+                "Webhook auto-registration attempt %d/3 failed: %s",
+                attempt + 1,
+                exc,
+            )
+            await asyncio.sleep(3.0)
+
+
+async def _run_render_webhook_server(cfg: Settings) -> None:
+    """Run FastAPI/Uvicorn on Render serving both `/api/webhook` and `/webapp`."""
+    import uvicorn
+
+    from api.index import _get_initialized_app, set_shared_db
+    from api.index import app as fastapi_app
+
+    port = cfg.web_port or 10000
+    active_db: PostgresDatabase | None = None
+    if cfg.database_url:
+        active_db = PostgresDatabase(cfg.database_url)
+        active_db.ensure_schema()
+        set_shared_db(active_db)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    uvi_config = uvicorn.Config(
+        fastapi_app,
+        host="0.0.0.0",
+        port=port,
+        log_level="warning",
+        access_log=False,
+    )
+    server = uvicorn.Server(uvi_config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    async def _boot_telegram_webhook() -> None:
+        try:
+            await _get_initialized_app(cfg, active_db)
+        except Exception as exc:
+            logger.warning("Pre-warming webhook bot app failed: %s", exc)
+        await _configure_webhook_on_boot(cfg)
+
+    stop_task = asyncio.create_task(stop_event.wait())
+    web_task = asyncio.create_task(server.serve())
+    hook_task = asyncio.create_task(_boot_telegram_webhook())
+    logger.info(
+        "Render webhook & WebApp server listening on 0.0.0.0:%d (/api/webhook, /webapp, /api/health)",
+        port,
+    )
 
     try:
-        application = build_application(settings)
-    except RuntimeError as exc:
-        logger.error("%s", exc)
+        done, _ = await asyncio.wait(
+            {stop_task, web_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if web_task in done and web_task.exception() is not None:
+            raise web_task.exception()  # type: ignore[misc]
+    except asyncio.CancelledError:
+        pass
+    finally:
+        stop_task.cancel()
+        hook_task.cancel()
+        server.should_exit = True
+        try:
+            await asyncio.wait_for(web_task, timeout=5.0)
+        except (asyncio.TimeoutError, Exception):
+            web_task.cancel()
+        if active_db is not None:
+            active_db.close()
+
+
+def main() -> int:
+    """Initialize logging and run in Render webhook mode or polling (+ optional web UI) mode."""
+    configure_logging(settings)
+
+    if not settings.telegram_bot_token:
+        logger.error(
+            "TELEGRAM_BOT_TOKEN is not set. Configure it in .env or environment variables."
+        )
         return 1
 
     if settings.owner_id is None:
@@ -323,15 +436,31 @@ def main() -> int:
             "GITHUB_TOKEN is empty; /addplayer image uploads will fail until configured."
         )
 
+    mode = settings.effective_bot_mode
     storage_label = "postgresql" if settings.database_url else str(settings.datasets_dir)
     logger.info(
-        "Starting Cricket Player Database Bot (storage=%s, repo=%s/%s@%s, web_port=%s)",
+        "Starting Cricket Player Database Bot (mode=%s, storage=%s, repo=%s/%s@%s, web_port=%s)",
+        mode,
         storage_label,
         settings.github_owner,
         settings.github_repo,
         settings.github_branch,
         settings.web_port,
     )
+
+    if mode == "webhook":
+        try:
+            asyncio.run(_run_render_webhook_server(settings))
+        except KeyboardInterrupt:
+            logger.info("Webhook server stopped by interrupt signal.")
+        return 0
+
+    try:
+        application = build_application(settings)
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        return 1
+
     try:
         if settings.web_port is not None:
             try:
