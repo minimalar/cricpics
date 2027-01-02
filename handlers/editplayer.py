@@ -192,6 +192,14 @@ async def _process_player_edit(
             existing["name"],
             merged_record,
         )
+        from services.players_registry import upsert_master_player
+
+        upsert_master_player(
+            patch.format,
+            saved_record,
+            previous_name=existing["name"],
+            thresholds=cfg.thresholds,
+        )
     except (DuplicatePlayerError, PlayerNotFoundError, ValidationError, DatasetError, Exception) as exc:
         logger.exception("Dataset update failed in /editplayer for '%s': %s", patch.name, exc)
         if upload_result is not None:

@@ -15,6 +15,7 @@ from handlers import (
     button_already_marked,
     get_admin_manager,
     get_callback_dedup,
+    get_clubhouse_manager,
     get_collection_manager,
     get_dataset_manager,
     get_settings,
@@ -23,31 +24,61 @@ from services.admin_manager import AdminStorageError
 from services.collection_manager import CollectionError
 from services.dataset_manager import DatasetError
 from services.player_search import search_player_across_formats
-from utils.formatting import format_mycards_list
+from services.players_registry import MASTER_PLAYERS
+from services.role_detection import analyze_player
+from utils.formatting import format_mycards_paginated
 from utils.validators import ValidationError, normalize_format
 
 logger = logging.getLogger(__name__)
+
+_MYCARDS_PER_PAGE = 10
 
 
 def build_mycards_filter_keyboard(
     user_id: int,
     active_filter: str,
     *,
+    page: int = 0,
+    total_pages: int = 1,
     webapp_url: str = "",
     is_private_chat: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Build format filter buttons (and Web App button in DM) for `/mycards`."""
-    items: list[tuple[str, str]] = [("all", "ALL")] + [
-        (fmt, FORMAT_LABELS[fmt]) for fmt in SUPPORTED_FORMATS
+    """Build filter (`All`, `TEST`, `ODI`, `T20`, `IPL`, `Duplicates Only`) and pagination buttons."""
+    items: list[tuple[str, str]] = [
+        ("all", "All"),
+        ("test", "TEST"),
+        ("odi", "ODI"),
+        ("t20", "T20"),
+        ("ipl", "IPL"),
+        ("dup", "Duplicates Only"),
     ]
-    buttons = [
+    filter_btns = [
         InlineKeyboardButton(
             text=f"✓ {label}" if key == active_filter else label,
-            callback_data=f"myc:{user_id}:{key}",
+            callback_data=f"myc:{user_id}:{key}:0",
         )
         for key, label in items
     ]
-    rows: list[list[InlineKeyboardButton]] = [buttons[:3], buttons[3:]]
+    rows: list[list[InlineKeyboardButton]] = [filter_btns[:4], filter_btns[4:]]
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(
+                InlineKeyboardButton("⬅️ Prev", callback_data=f"myc:{user_id}:{active_filter}:{page - 1}")
+            )
+        nav_row.append(
+            InlineKeyboardButton(f"Page {page + 1}/{total_pages}", callback_data=f"myc:{user_id}:noop:{page}")
+        )
+        if page + 1 < total_pages:
+            nav_row.append(
+                InlineKeyboardButton("Next ➡️", callback_data=f"myc:{user_id}:{active_filter}:{page + 1}")
+            )
+        rows.append(nav_row)
+    else:
+        rows.append(
+            [InlineKeyboardButton(f"Page 1/{total_pages}", callback_data=f"myc:{user_id}:noop:0")]
+        )
+
     if is_private_chat and webapp_url:
         rows.append(
             [
@@ -60,8 +91,27 @@ def build_mycards_filter_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+async def _load_roles_fallback(context: ContextTypes.DEFAULT_TYPE) -> dict[tuple[str, str], str]:
+    """Only runs when `MASTER_PLAYERS` wasn't initialized (e.g. isolated unit tests)."""
+    if MASTER_PLAYERS:
+        return {}
+    cfg = get_settings(context)
+    dm = get_dataset_manager(context)
+    try:
+        all_ds = await dm.read_all_formats()
+    except Exception:
+        return {}
+    roles: dict[tuple[str, str], str] = {}
+    for fmt, recs in all_ds.items():
+        for rec in recs:
+            nm = str(rec.get("name", "")).strip()
+            if nm:
+                roles[(nm.casefold(), fmt.upper())] = analyze_player(rec, cfg.thresholds).role
+    return roles
+
+
 async def mycards_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Display all cricket cards owned by the requesting Telegram user."""
+    """Display grouped/stacked (`2x`, `🔒`) cards owned by the requesting user."""
     message = update.effective_message
     user = update.effective_user
     chat = getattr(update, "effective_chat", None)
@@ -69,33 +119,50 @@ async def mycards_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     selected_format: str | None = None
+    duplicates_only = False
+    active_key = "all"
     if context.args:
-        try:
-            selected_format = normalize_format(" ".join(context.args))
-        except ValidationError as exc:
-            await message.reply_text(f"❌ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
-            return
+        arg_str = " ".join(context.args).strip()
+        if arg_str.casefold() in {"dup", "dups", "duplicates", "duplicates only"}:
+            duplicates_only = True
+            active_key = "dup"
+        else:
+            try:
+                selected_format = normalize_format(arg_str)
+                active_key = selected_format
+            except ValidationError as exc:
+                await message.reply_text(f"❌ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+                return
 
     collection_manager = get_collection_manager(context)
+    clubhouse_manager = get_clubhouse_manager(context)
     try:
         cards = await collection_manager.get_user_cards(user.id)
+        equipped_uids = await clubhouse_manager.get_equipped_uids(user.id)
     except CollectionError as exc:
         logger.error("Failed reading user cards in /mycards: %s", exc)
         await message.reply_text("❌ Unable to load your card collection right now.")
         return
 
+    roles_fb = await _load_roles_fallback(context)
     cfg = get_settings(context)
     is_private = chat is not None and chat.type == ChatType.PRIVATE
     owner_label = user.full_name or (f"@{user.username}" if user.username else str(user.id))
-    text = format_mycards_list(
+    text, safe_page, total_pages = format_mycards_paginated(
         cards,
         selected_format=selected_format,
+        duplicates_only=duplicates_only,
         owner_label=owner_label,
+        equipped_uids=equipped_uids,
+        page=0,
+        per_page=_MYCARDS_PER_PAGE,
+        roles_fallback=roles_fb,
     )
-    active_key = selected_format or "all"
     reply_markup = build_mycards_filter_keyboard(
         user.id,
         active_key,
+        page=safe_page,
+        total_pages=total_pages,
         webapp_url=cfg.webapp_url,
         is_private_chat=is_private,
     )
@@ -110,16 +177,18 @@ async def mycards_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def mycards_filter_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Switch `/mycards` format filter in-place (locked to the card owner)."""
+    """Switch `/mycards` format/duplicates filter and pagination in-place (owner-only)."""
     query = update.callback_query
     if query is None or not query.data:
         return
 
-    parts = query.data.split(":", 2)
-    if len(parts) != 3:
+    parts = query.data.split(":")
+    if len(parts) not in {3, 4}:
         await query.answer()
         return
-    _, target_uid_str, filter_key = parts
+    target_uid_str = parts[1]
+    filter_key = parts[2]
+    page = int(parts[3]) if len(parts) == 4 and parts[3].lstrip("-").isdigit() else 0
     if not target_uid_str.isdigit():
         await query.answer()
         return
@@ -128,6 +197,10 @@ async def mycards_filter_callback(
     clicker = query.from_user
     if clicker is None or clicker.id != target_uid:
         await query.answer("Run /mycards to view your own collection.", show_alert=True)
+        return
+
+    if filter_key == "noop":
+        await query.answer()
         return
 
     dedup = get_callback_dedup(context)
@@ -140,34 +213,41 @@ async def mycards_filter_callback(
         await query.answer()
         return
 
-    selected_format = None if filter_key == "all" else filter_key
+    duplicates_only = filter_key == "dup"
+    selected_format = None if filter_key in {"all", "dup"} else filter_key
     async with dedup.lock_message(message.chat_id, message.message_id):
-        if button_already_marked(query):
-            await query.answer("Already showing this view.")
-            return
-
         collection_manager = get_collection_manager(context)
+        clubhouse_manager = get_clubhouse_manager(context)
         try:
             cards = await collection_manager.get_user_cards(target_uid)
+            equipped_uids = await clubhouse_manager.get_equipped_uids(target_uid)
         except CollectionError as exc:
             logger.error("Failed reading cards in /mycards callback: %s", exc)
             await query.answer("Failed to load your cards.", show_alert=True)
             return
 
+        roles_fb = await _load_roles_fallback(context)
         cfg = get_settings(context)
         chat = getattr(message, "chat", None)
         is_private = chat is not None and chat.type == ChatType.PRIVATE
         owner_label = clicker.full_name or (
             f"@{clicker.username}" if clicker.username else str(clicker.id)
         )
-        text = format_mycards_list(
+        text, safe_page, total_pages = format_mycards_paginated(
             cards,
             selected_format=selected_format,
+            duplicates_only=duplicates_only,
             owner_label=owner_label,
+            equipped_uids=equipped_uids,
+            page=page,
+            per_page=_MYCARDS_PER_PAGE,
+            roles_fallback=roles_fb,
         )
         reply_markup = build_mycards_filter_keyboard(
             target_uid,
             filter_key,
+            page=safe_page,
+            total_pages=total_pages,
             webapp_url=cfg.webapp_url,
             is_private_chat=is_private,
         )

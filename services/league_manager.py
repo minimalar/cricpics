@@ -607,6 +607,7 @@ class LeagueManager:
                 champion.owner_id,
                 prize_awarded,
                 username=champion.username,
+                instant=True,
             )
 
         summary = {

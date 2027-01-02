@@ -910,6 +910,7 @@ class DraftManager:
                 draft.owner_id,
                 reward,
                 username=draft.owner_username,
+                instant=True,
             )
 
         draft.gauntlet_results = round_summaries

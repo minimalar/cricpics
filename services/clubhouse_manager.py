@@ -17,6 +17,8 @@ from psycopg.types.json import Jsonb
 
 from config import settings
 from services.dataset_manager import write_json_atomic
+from services.players_registry import MASTER_PLAYERS, get_full_player
+from services.user_store import UserStateStore, get_equipped_uids, new_card_uid
 from utils.validators import canonical_name_key, normalize_format, normalize_name
 
 if TYPE_CHECKING:
@@ -272,6 +274,16 @@ class ClubhouseSquad:
             )
         return keys
 
+    def equipped_uids(self) -> set[str]:
+        """Return all card instance `uid`s currently equipped across XI, Impact, and Subs."""
+        return get_equipped_uids(
+            {
+                "playing_xi": self.starting_xi,
+                "impact_player": self.impact_player,
+                "substitutes": self.substitutes,
+            }
+        )
+
     def player_format_in_squad(self, player_name: str) -> str | None:
         """Return the format currently assigned for `player_name`, or None if absent."""
         target_key = canonical_name_key(player_name)
@@ -317,7 +329,10 @@ def _clean_card_entry(raw: Any) -> dict[str, str] | None:
         fmt = normalize_format(str(raw.get("format", "")))
     except Exception:
         return None
-    return {"name": name, "format": fmt}
+    entry: dict[str, str] = {"name": name, "format": fmt}
+    if raw.get("uid"):
+        entry["uid"] = str(raw["uid"])
+    return entry
 
 
 class ClubhouseManager:
@@ -329,14 +344,19 @@ class ClubhouseManager:
         clubhouse_file: Path | None = None,
         profiles_file: Path | None = None,
         db: PostgresDatabase | None = None,
+        user_store: UserStateStore | None = None,
     ) -> None:
         self.db = db
+        self.user_store = user_store
         self.clubhouse_file = (clubhouse_file or settings.user_clubhouse_file).resolve()
         self.profiles_file = (profiles_file or settings.user_profiles_file).resolve()
         self._lock = asyncio.Lock()
 
     def ensure_initialized(self) -> None:
         """Ensure PostgreSQL tables exist or create local JSON stores."""
+        if self.user_store is not None:
+            self.user_store.ensure_initialized()
+            return
         if self.db is not None:
             self.db.ensure_schema()
             return
@@ -347,7 +367,12 @@ class ClubhouseManager:
         if not self.profiles_file.exists():
             write_json_atomic(self.profiles_file, {"profiles": {}})
 
-    # --- Profile management (Clubhouse Name + Home Stadium Card) ---
+    # --- Profile management (Clubhouse Name) ---
+
+    async def get_equipped_uids(self, user_id: int, *, sport: str = "cricket") -> set[str]:
+        """Collect all card `uid`s currently equipped in `user_id`'s Clubhouse."""
+        squad = await self.get_squad(user_id, sport=sport)
+        return squad.equipped_uids()
 
     def _pg_get_profile(self, user_id: int) -> UserProfile | None:
         assert self.db is not None
@@ -376,7 +401,16 @@ class ClubhouseManager:
             raise ClubhouseError(f"Failed loading user profile: {exc}") from exc
 
     async def get_profile(self, user_id: int) -> UserProfile | None:
-        """Fetch manager profile (`clubhouse_name`, `home_stadium`) or None if uninitialized."""
+        """Fetch manager profile (`clubhouse_name`) or None if uninitialized."""
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            if not user_obj.get("clubhouse_name") and not user_obj.get("username"):
+                return None
+            return UserProfile(
+                user_id=user_id,
+                username=user_obj.get("username"),
+                clubhouse_name=user_obj.get("clubhouse_name"),
+            )
         if self.db is not None:
             return await asyncio.to_thread(self._pg_get_profile, user_id)
 
@@ -461,6 +495,56 @@ class ClubhouseManager:
         """Set once (immutable thereafter), validating space-insensitive uniqueness."""
         cleaned = validate_clubhouse_name(clubhouse_name)
         compact_target = clubhouse_compact_key(cleaned)
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            existing_own = str(user_obj.get("clubhouse_name") or "").strip()
+            if existing_own:
+                raise ClubhouseError(
+                    f"Clubhouse name is already locked as '{existing_own}' and cannot be changed."
+                )
+            # Check in RAM cache across loaded users first
+            for other_uid, other_obj in self.user_store.user_cache.items():
+                if other_uid != user_id:
+                    other_c = str(other_obj.get("clubhouse_name") or "").strip()
+                    if other_c and clubhouse_compact_key(other_c) == compact_target:
+                        raise ClubhouseError(
+                            f"Clubhouse name '{cleaned}' is already owned! Pick another name."
+                        )
+            # Also check persistent DB/table uniqueness so offline users' names are protected
+            if self.db is not None:
+                def _check_and_write() -> None:
+                    assert self.db is not None
+                    with self.db.connection() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                SELECT user_id FROM users
+                                WHERE LOWER(REGEXP_REPLACE(clubhouse_name, E'\\\\s+', '', 'g')) = %s
+                                  AND user_id <> %s
+                                UNION
+                                SELECT user_id FROM user_profiles
+                                WHERE LOWER(REGEXP_REPLACE(clubhouse_name, E'\\\\s+', '', 'g')) = %s
+                                  AND user_id <> %s
+                                LIMIT 1
+                                """,
+                                (compact_target, user_id, compact_target, user_id),
+                            )
+                            if cur.fetchone() is not None:
+                                raise ClubhouseError(
+                                    f"Clubhouse name '{cleaned}' is already owned! Pick another name."
+                                )
+
+                await asyncio.to_thread(_check_and_write)
+            user_obj["clubhouse_name"] = cleaned
+            if username:
+                user_obj["username"] = username
+            self.user_store.mark_dirty(user_id)
+            await self.user_store.instant_flush_user(user_id)
+            return UserProfile(
+                user_id=user_id,
+                username=user_obj.get("username"),
+                clubhouse_name=cleaned,
+            )
         if self.db is not None:
             return await asyncio.to_thread(
                 self._pg_set_clubhouse_name, user_id, cleaned, username
@@ -604,6 +688,20 @@ class ClubhouseManager:
     ) -> ClubhouseSquad:
         """Load `user_id`'s squad for `sport`."""
         clean_sport = sport.strip().casefold() or "cricket"
+        if self.user_store is not None and clean_sport == "cricket":
+            user_obj = await self.user_store.get_user(user_id)
+            raw = user_obj.get("clubhouse_squad") or {}
+            xi_src = raw.get("playing_xi") if isinstance(raw.get("playing_xi"), list) else raw.get("starting_xi", [])
+            xi = [c for c in (_clean_card_entry(x) for x in (xi_src or [])) if c][:MAX_STARTING_XI]
+            imp = _clean_card_entry(raw.get("impact_player"))
+            subs = [c for c in (_clean_card_entry(x) for x in (raw.get("substitutes") or [])) if c][:MAX_SUBSTITUTES]
+            return ClubhouseSquad(
+                user_id=user_id,
+                sport=clean_sport,
+                starting_xi=xi,
+                impact_player=imp,
+                substitutes=subs,
+            )
         if self.db is not None:
             return await asyncio.to_thread(self._pg_get_squad, user_id, clean_sport)
 
@@ -663,7 +761,21 @@ class ClubhouseManager:
             raise ClubhouseError(f"Failed saving Clubhouse squad: {exc}") from exc
 
     async def save_squad(self, squad: ClubhouseSquad) -> ClubhouseSquad:
-        """Persist `squad` changes."""
+        """Persist `squad` changes (or update RAM `user_cache` + mark dirty in 0ms)."""
+        if self.user_store is not None and squad.sport == "cricket":
+            user_obj = await self.user_store.get_user(squad.user_id)
+            def _to_light(c: dict[str, str]) -> dict[str, str]:
+                d: dict[str, str] = {"name": c["name"], "format": str(c["format"]).upper()}
+                if c.get("uid"):
+                    d["uid"] = str(c["uid"])
+                return d
+            user_obj["clubhouse_squad"] = {
+                "playing_xi": [_to_light(c) for c in squad.starting_xi],
+                "impact_player": _to_light(squad.impact_player) if squad.impact_player else None,
+                "substitutes": [_to_light(c) for c in squad.substitutes],
+            }
+            self.user_store.mark_dirty(squad.user_id)
+            return squad
         if self.db is not None:
             return await asyncio.to_thread(self._pg_save_squad, squad)
 
@@ -685,8 +797,9 @@ class ClubhouseManager:
         fmt: str,
         owned_cards: list[dict[str, Any]],
         sport: str = "cricket",
+        card_uid: str | None = None,
     ) -> ClubhouseSquad:
-        """Assign an owned `(player_name, fmt)` card into Starting XI, Impact Player, or Substitutes."""
+        """Assign an owned `(player_name, fmt)` copy (`uid`) into XI, Impact, or Subs."""
         norm_fmt = normalize_format(fmt)
         target_key = canonical_name_key(player_name)
 
@@ -702,18 +815,45 @@ class ClubhouseManager:
         if matched_owned is None:
             raise ClubhouseError("You can only place cards that you own into your Clubhouse.")
 
+        squad = await self.get_squad(user_id, sport=sport)
+        existing_fmt = squad.player_format_in_squad(str(matched_owned.get("name", player_name)))
+        if existing_fmt is not None and existing_fmt != norm_fmt:
+            raise ClubhouseError(
+                f"{str(matched_owned.get('name', player_name)).strip()} ({existing_fmt.upper()}) is already in your Clubhouse! "
+                f"Only one format per player is allowed — remove {existing_fmt.upper()} first to switch."
+            )
+
+        # Preserve existing uid if moving slots, otherwise pick first available uid (or supplied uid).
+        existing_entry = next(
+            (
+                c
+                for c in [*squad.starting_xi, *squad.substitutes, *([squad.impact_player] if squad.impact_player else [])]
+                if canonical_name_key(c["name"]) == target_key and c["format"] == norm_fmt
+            ),
+            None,
+        )
+        chosen_uid = (
+            str(card_uid)
+            if card_uid
+            else (
+                str(existing_entry["uid"])
+                if existing_entry and existing_entry.get("uid")
+                else (
+                    str(matched_owned["uid"])
+                    if matched_owned.get("uid")
+                    else (
+                        str(matched_owned["uids"][0])
+                        if matched_owned.get("uids")
+                        else new_card_uid()
+                    )
+                )
+            )
+        )
         canonical_card = {
+            "uid": chosen_uid,
             "name": str(matched_owned.get("name", player_name)).strip(),
             "format": norm_fmt,
         }
-
-        squad = await self.get_squad(user_id, sport=sport)
-        existing_fmt = squad.player_format_in_squad(canonical_card["name"])
-        if existing_fmt is not None and existing_fmt != norm_fmt:
-            raise ClubhouseError(
-                f"{canonical_card['name']} ({existing_fmt.upper()}) is already in your Clubhouse! "
-                f"Only one format per player is allowed — remove {existing_fmt.upper()} first to switch."
-            )
 
         # Remove from any existing role first so moving between XI/Impact/Sub is seamless.
         squad.starting_xi = [
@@ -840,19 +980,31 @@ class ClubhouseManager:
         if resolved_squad.impact_player is None:
             errors.append("Designate 1 Impact Player in your Clubhouse before entering.")
 
-        all_datasets = (
-            datasets if datasets is not None else await dataset_manager.read_all_formats()
-        )
         lookup: dict[tuple[str, str], dict[str, Any]] = {}
-        for fmt_key, records in all_datasets.items():
-            for rec in records:
-                lookup[(canonical_name_key(str(rec.get("name", ""))), fmt_key)] = rec
+        datasets_loaded: dict[str, list[dict[str, Any]]] | None = datasets
+
+        if datasets_loaded is not None:
+            for fmt_key, records in datasets_loaded.items():
+                for rec in records:
+                    lookup[(canonical_name_key(str(rec.get("name", ""))), fmt_key)] = rec
+
+        async def _find_rec(name: str, fmt_str: str) -> dict[str, Any] | None:
+            nonlocal datasets_loaded
+            if datasets_loaded is None:
+                m_rec = get_full_player(name, fmt_str)
+                if m_rec is not None:
+                    return m_rec
+                datasets_loaded = await dataset_manager.read_all_formats()
+                for fmt_key, records in datasets_loaded.items():
+                    for rec in records:
+                        lookup[(canonical_name_key(str(rec.get("name", ""))), fmt_key)] = rec
+            return lookup.get((canonical_name_key(name), fmt_str.casefold()))
 
         xi_records: list[dict[str, Any]] = []
         wk_count = 0
         bowler_count = 0
         for item in resolved_squad.starting_xi:
-            rec = lookup.get((canonical_name_key(item["name"]), item["format"]))
+            rec = await _find_rec(item["name"], item["format"])
             if rec is None:
                 errors.append(
                     f"Card {item['name']} ({item['format'].upper()}) was not found in the database."
@@ -867,11 +1019,8 @@ class ClubhouseManager:
 
         impact_record: dict[str, Any] | None = None
         if resolved_squad.impact_player is not None:
-            imp_rec = lookup.get(
-                (
-                    canonical_name_key(resolved_squad.impact_player["name"]),
-                    resolved_squad.impact_player["format"],
-                )
+            imp_rec = await _find_rec(
+                resolved_squad.impact_player["name"], resolved_squad.impact_player["format"]
             )
             if imp_rec is None:
                 errors.append(

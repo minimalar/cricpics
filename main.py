@@ -94,9 +94,11 @@ from services.dataset_manager import DatasetManager
 from services.github_upload import GitHubUploader
 from services.league_manager import LeagueManager
 from services.market_manager import MarketManager
+from services.players_registry import load_master_players
 from services.pvp_draft_manager import DraftManager, PvPManager
 from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
+from services.user_store import UserStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -131,13 +133,24 @@ async def _search_worker_loop(
 
 
 async def _post_init(application: Application) -> None:
-    """Publish scoped slash commands, Web App menu button, and background search worker."""
+    """Load `MASTER_PLAYERS` into RAM, publish scoped commands, and start background loops."""
+    dm = application.bot_data.get("dataset_manager")
+    cfg = application.bot_data.get("settings")
+    if isinstance(dm, DatasetManager):
+        try:
+            datasets = await dm.read_all_formats()
+            load_master_players(
+                datasets, thresholds=cfg.thresholds if isinstance(cfg, Settings) else None
+            )
+            logger.info("Loaded MASTER_PLAYERS static registry into RAM.")
+        except Exception as exc:
+            logger.warning("Failed loading MASTER_PLAYERS on startup: %s", exc)
+
     admin_manager = application.bot_data.get("admin_manager")
     if isinstance(admin_manager, AdminManager):
         await sync_all_command_menus(application.bot, admin_manager)
     else:
         await application.bot.set_my_commands(list(BOT_COMMANDS))
-    cfg = application.bot_data.get("settings")
     webapp_url = cfg.webapp_url if isinstance(cfg, Settings) else ""
     try:
         if webapp_url.startswith("https://"):
@@ -155,17 +168,26 @@ async def _post_init(application: Application) -> None:
         application.bot_data["search_worker_task"] = asyncio.create_task(
             _search_worker_loop(application)
         )
+    user_store = application.bot_data.get("user_store")
+    if isinstance(user_store, UserStateStore) and "user_sync_task" not in application.bot_data:
+        application.bot_data["user_sync_task"] = asyncio.create_task(
+            user_store.start_sync_loop()
+        )
 
 
 async def _post_shutdown(application: Application) -> None:
-    """Cancel background tasks cleanly when the bot shuts down."""
-    task = application.bot_data.pop("search_worker_task", None)
-    if task is not None and not task.done():
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
+    """Cancel background tasks and force-flush dirty users before shutdown."""
+    for key in ("search_worker_task", "user_sync_task"):
+        task = application.bot_data.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+    user_store = application.bot_data.get("user_store")
+    if isinstance(user_store, UserStateStore):
+        await user_store.shutdown()
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -185,6 +207,7 @@ def build_application(
     *,
     serverless: bool = False,
     db: PostgresDatabase | None = None,
+    user_store: UserStateStore | None = None,
 ) -> Application:
     """Build and wire the `python-telegram-bot` Application for polling or serverless webhook."""
     cfg = app_settings or settings
@@ -198,6 +221,11 @@ def build_application(
         active_db = PostgresDatabase(cfg.database_url)
         active_db.ensure_schema()
 
+    active_user_store = user_store or UserStateStore(
+        store_file=cfg.user_store_file, db=active_db
+    )
+    active_user_store.ensure_initialized()
+
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=active_db)
     dataset_manager.ensure_datasets_exist()
 
@@ -207,7 +235,7 @@ def build_application(
     admin_manager.ensure_initialized()
 
     collection_manager = CollectionManager(
-        cards_file=cfg.user_cards_file, db=active_db
+        cards_file=cfg.user_cards_file, db=active_db, user_store=active_user_store
     )
     collection_manager.ensure_initialized()
 
@@ -226,7 +254,7 @@ def build_application(
     search_manager.ensure_initialized()
 
     currency_manager = CurrencyManager(
-        balances_file=cfg.user_balances_file, db=active_db
+        balances_file=cfg.user_balances_file, db=active_db, user_store=active_user_store
     )
     currency_manager.ensure_initialized()
 
@@ -240,6 +268,7 @@ def build_application(
         clubhouse_file=cfg.user_clubhouse_file,
         profiles_file=cfg.user_profiles_file,
         db=active_db,
+        user_store=active_user_store,
     )
     clubhouse_manager.ensure_initialized()
 
@@ -272,6 +301,7 @@ def build_application(
     application.bot_data["settings"] = cfg
     if active_db is not None:
         application.bot_data["database"] = active_db
+    application.bot_data["user_store"] = active_user_store
     application.bot_data["dataset_manager"] = dataset_manager
     application.bot_data["admin_manager"] = admin_manager
     application.bot_data["collection_manager"] = collection_manager
@@ -357,7 +387,8 @@ def build_application(
     )
     application.add_handler(
         CallbackQueryHandler(
-            mycards_filter_callback, pattern=r"^myc:\d+:(all|odi|test|t20|ipl)$"
+            mycards_filter_callback,
+            pattern=r"^myc:\d+:(all|odi|test|t20|ipl|dup|noop)(:-?\d+)?$",
         )
     )
     application.add_handler(
@@ -433,12 +464,15 @@ async def _run_polling_and_web(application: Application, cfg: Settings) -> None:
     import uvicorn
 
     from api.index import app as fastapi_app
-    from api.index import set_shared_db
+    from api.index import set_shared_db, set_shared_user_store
 
     assert cfg.web_port is not None
     active_db = application.bot_data.get("database")
     if isinstance(active_db, PostgresDatabase):
         set_shared_db(active_db)
+    shared_store = application.bot_data.get("user_store")
+    if isinstance(shared_store, UserStateStore):
+        set_shared_user_store(shared_store)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -555,7 +589,7 @@ async def _run_render_webhook_server(cfg: Settings) -> None:
     """Run FastAPI/Uvicorn on Render serving both `/api/webhook` and `/webapp`."""
     import uvicorn
 
-    from api.index import _get_initialized_app, set_shared_db
+    from api.index import _get_initialized_app, set_shared_db, set_shared_user_store
     from api.index import app as fastapi_app
 
     port = cfg.web_port or 10000
@@ -564,6 +598,15 @@ async def _run_render_webhook_server(cfg: Settings) -> None:
         active_db = PostgresDatabase(cfg.database_url)
         active_db.ensure_schema()
         set_shared_db(active_db)
+
+    shared_user_store = UserStateStore(store_file=cfg.user_store_file, db=active_db)
+    shared_user_store.ensure_initialized()
+    set_shared_user_store(shared_user_store)
+    try:
+        init_ds = await DatasetManager(datasets_dir=cfg.datasets_dir, db=active_db).read_all_formats()
+        load_master_players(init_ds, thresholds=cfg.thresholds)
+    except Exception as exc:
+        logger.warning("Preloading MASTER_PLAYERS on webhook boot failed: %s", exc)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -606,6 +649,9 @@ async def _run_render_webhook_server(cfg: Settings) -> None:
     search_task = asyncio.create_task(
         _search_worker_loop(_get_webhook_app, stop_event=stop_event)
     )
+    user_sync_task = asyncio.create_task(
+        shared_user_store.start_sync_loop(stop_event=stop_event)
+    )
     logger.info(
         "Render webhook & WebApp server listening on 0.0.0.0:%d (/api/webhook, /webapp, /api/health)",
         port,
@@ -624,6 +670,8 @@ async def _run_render_webhook_server(cfg: Settings) -> None:
         stop_task.cancel()
         hook_task.cancel()
         search_task.cancel()
+        user_sync_task.cancel()
+        await shared_user_store.shutdown()
         server.should_exit = True
         try:
             await asyncio.wait_for(web_task, timeout=5.0)

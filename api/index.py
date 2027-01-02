@@ -49,7 +49,9 @@ from services.market_manager import (
     current_ist_date,
     seconds_until_ist_midnight,
 )
+from services.players_registry import MASTER_PLAYERS, load_master_players
 from services.role_detection import analyze_player
+from services.user_store import UserStateStore
 from utils.validators import canonical_name_key
 
 logger = logging.getLogger(__name__)
@@ -58,14 +60,21 @@ _settings = Settings.from_env()
 configure_logging(_settings)
 
 _db_instance: PostgresDatabase | None = None
+_shared_user_store: UserStateStore | None = None
 _loop_apps: dict[int, tuple[str, Any]] = {}
 
 
 def set_shared_db(db: PostgresDatabase | None) -> None:
-    """Allow `main.py` (Wispbyte/polling+web) to share its PostgresDatabase pool with FastAPI."""
+    """Allow `main.py` (Wispbyte/Render) to share its PostgresDatabase pool with FastAPI."""
     global _db_instance
     if db is not None:
         _db_instance = db
+
+
+def set_shared_user_store(store: UserStateStore | None) -> None:
+    """Allow `main.py` (Wispbyte/Render) to share its RAM `UserStateStore` with FastAPI."""
+    global _shared_user_store
+    _shared_user_store = store
 
 
 def _get_db(cfg: Settings) -> PostgresDatabase | None:
@@ -90,8 +99,17 @@ async def _get_initialized_app(cfg: Settings, db: PostgresDatabase | None):
         except Exception:
             pass
 
-    tg_app = build_application(cfg, serverless=True, db=db)
+    tg_app = build_application(
+        cfg, serverless=True, db=db, user_store=_shared_user_store
+    )
     await tg_app.initialize()
+    if not MASTER_PLAYERS:
+        try:
+            dm = tg_app.bot_data.get("dataset_manager")
+            if dm is not None:
+                load_master_players(await dm.read_all_formats(), thresholds=cfg.thresholds)
+        except Exception:
+            pass
     _loop_apps[loop_id] = (cfg.telegram_bot_token, tg_app)
     return tg_app
 
@@ -1094,13 +1112,14 @@ _DATASETS_CACHE_TTL_SECONDS = 15.0
 async def _get_datasets_cached(
     dataset_manager: DatasetManager, cfg: Settings, db: PostgresDatabase | None
 ) -> dict[str, list[dict[str, Any]]]:
-    """Short-TTL in-memory cache of player catalog per store to eliminate repeat round-trips."""
+    """Short-TTL in-memory cache of player catalog per store (plus warms MASTER_PLAYERS)."""
     cache_key = f"{'pg:' + str(id(db)) if db is not None else 'fs:' + str(cfg.datasets_dir)}"
     now = time.monotonic()
     hit = _DATASETS_CACHE.get(cache_key)
     if hit is not None and (now - hit[0]) < _DATASETS_CACHE_TTL_SECONDS:
         return hit[1]
     datasets = await dataset_manager.read_all_formats()
+    load_master_players(datasets, thresholds=cfg.thresholds)
     _DATASETS_CACHE[cache_key] = (now, datasets)
     return datasets
 
@@ -1112,9 +1131,13 @@ async def webapp_collection(body: WebAppAuthRequest) -> JSONResponse:
     user_id, user_name, _ = _verify_webapp_user(body.init_data, cfg)
     db = _require_webapp_db(cfg)
 
-    collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
+    collection_manager = CollectionManager(
+        cards_file=cfg.user_cards_file, db=db, user_store=_shared_user_store
+    )
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
-    currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+    currency_manager = CurrencyManager(
+        balances_file=cfg.user_balances_file, db=db, user_store=_shared_user_store
+    )
 
     owned_cards, datasets, balance = await asyncio.gather(
         collection_manager.get_user_cards(user_id),
@@ -1141,7 +1164,9 @@ async def webapp_market(body: WebAppAuthRequest) -> JSONResponse:
 
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     market_manager = MarketManager(market_file=cfg.market_file, db=db)
-    currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+    currency_manager = CurrencyManager(
+        balances_file=cfg.user_balances_file, db=db, user_store=_shared_user_store
+    )
 
     datasets, balance, purchased = await asyncio.gather(
         _get_datasets_cached(dataset_manager, cfg, db),
@@ -1170,8 +1195,12 @@ async def webapp_market_buy(body: WebAppMarketBuyRequest) -> JSONResponse:
 
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     market_manager = MarketManager(market_file=cfg.market_file, db=db)
-    currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
-    collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
+    currency_manager = CurrencyManager(
+        balances_file=cfg.user_balances_file, db=db, user_store=_shared_user_store
+    )
+    collection_manager = CollectionManager(
+        cards_file=cfg.user_cards_file, db=db, user_store=_shared_user_store
+    )
 
     datasets, purchased = await asyncio.gather(
         _get_datasets_cached(dataset_manager, cfg, db),
@@ -1227,7 +1256,9 @@ async def webapp_market_reroll(body: WebAppAuthRequest) -> JSONResponse:
     today = current_ist_date()
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     market_manager = MarketManager(market_file=cfg.market_file, db=db)
-    currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+    currency_manager = CurrencyManager(
+        balances_file=cfg.user_balances_file, db=db, user_store=_shared_user_store
+    )
 
     datasets, purchased = await asyncio.gather(
         _get_datasets_cached(dataset_manager, cfg, db),
@@ -1277,7 +1308,9 @@ async def webapp_auction(body: WebAppAuthRequest) -> JSONResponse:
     db = _require_webapp_db(cfg)
 
     auction_manager = AuctionManager(auctions_file=cfg.auctions_file, db=db)
-    currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+    currency_manager = CurrencyManager(
+        balances_file=cfg.user_balances_file, db=db, user_store=_shared_user_store
+    )
     auction_manager.ensure_initialized()
 
     await auction_manager.settle_ended_auctions()
@@ -1317,7 +1350,9 @@ async def webapp_auction_bid(body: WebAppAuctionBidRequest) -> JSONResponse:
     db = _require_webapp_db(cfg)
 
     auction_manager = AuctionManager(auctions_file=cfg.auctions_file, db=db)
-    currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+    currency_manager = CurrencyManager(
+        balances_file=cfg.user_balances_file, db=db, user_store=_shared_user_store
+    )
 
     outcome = await auction_manager.place_bid(
         body.contract_id,
@@ -1379,8 +1414,11 @@ async def webapp_clubhouse(body: WebAppAuthRequest) -> JSONResponse:
         clubhouse_file=cfg.user_clubhouse_file,
         profiles_file=cfg.user_profiles_file,
         db=db,
+        user_store=_shared_user_store,
     )
-    collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
+    collection_manager = CollectionManager(
+        cards_file=cfg.user_cards_file, db=db, user_store=_shared_user_store
+    )
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
 
     profile, squad, owned_cards, datasets = await asyncio.gather(
@@ -1413,6 +1451,7 @@ async def webapp_clubhouse_profile(body: WebAppClubhouseNameRequest) -> JSONResp
         clubhouse_file=cfg.user_clubhouse_file,
         profiles_file=cfg.user_profiles_file,
         db=db,
+        user_store=_shared_user_store,
     )
     try:
         profile = await clubhouse_manager.set_clubhouse_name(
@@ -1434,8 +1473,11 @@ async def webapp_clubhouse_assign(body: WebAppClubhouseAssignRequest) -> JSONRes
         clubhouse_file=cfg.user_clubhouse_file,
         profiles_file=cfg.user_profiles_file,
         db=db,
+        user_store=_shared_user_store,
     )
-    collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
+    collection_manager = CollectionManager(
+        cards_file=cfg.user_cards_file, db=db, user_store=_shared_user_store
+    )
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     owned_cards = await collection_manager.get_user_cards(user_id)
 
@@ -1472,6 +1514,7 @@ async def webapp_clubhouse_remove(body: WebAppClubhouseCardRequest) -> JSONRespo
         clubhouse_file=cfg.user_clubhouse_file,
         profiles_file=cfg.user_profiles_file,
         db=db,
+        user_store=_shared_user_store,
     )
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     squad = await clubhouse_manager.remove_card(
@@ -1499,6 +1542,7 @@ async def webapp_clubhouse_clear(body: WebAppAuthRequest) -> JSONResponse:
         clubhouse_file=cfg.user_clubhouse_file,
         profiles_file=cfg.user_profiles_file,
         db=db,
+        user_store=_shared_user_store,
     )
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     squad = await clubhouse_manager.clear_squad(user_id)

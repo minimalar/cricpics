@@ -18,6 +18,7 @@ from services.dataset_manager import write_json_atomic
 
 if TYPE_CHECKING:
     from services.database import PostgresDatabase
+    from services.user_store import UserStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -86,13 +87,18 @@ class CurrencyManager:
         *,
         balances_file: Path | None = None,
         db: PostgresDatabase | None = None,
+        user_store: UserStateStore | None = None,
     ) -> None:
         self.db = db
+        self.user_store = user_store
         self.balances_file = (balances_file or settings.user_balances_file).resolve()
         self._lock = asyncio.Lock()
 
     def ensure_initialized(self) -> None:
         """Ensure PostgreSQL schema exists or create local `user_balances.json`."""
+        if self.user_store is not None:
+            self.user_store.ensure_initialized()
+            return
         if self.db is not None:
             self.db.ensure_schema()
             return
@@ -116,6 +122,9 @@ class CurrencyManager:
 
     async def get_balance(self, user_id: int) -> int:
         """Return user's current Counters (💮) balance."""
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            return max(0, int(user_obj.get("counters", 0)))
         if self.db is not None:
             return await asyncio.to_thread(self._pg_get_balance, user_id)
 
@@ -158,11 +167,22 @@ class CurrencyManager:
         amount: int,
         *,
         username: str | None = None,
+        instant: bool = False,
     ) -> int:
         """Add positive `amount` Counters to `user_id` and return the new balance."""
         if amount <= 0:
             raise ValueError("Amount to add must be a positive integer.")
         clean_username = username.lstrip("@").strip() if username else None
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            if clean_username:
+                user_obj["username"] = clean_username
+            new_bal = max(0, int(user_obj.get("counters", 0))) + int(amount)
+            user_obj["counters"] = new_bal
+            self.user_store.mark_dirty(user_id)
+            if instant:
+                await self.user_store.instant_flush_user(user_id)
+            return new_bal
         if self.db is not None:
             return await asyncio.to_thread(
                 self._pg_add_cash, user_id, int(amount), clean_username
@@ -231,6 +251,17 @@ class CurrencyManager:
             return SpendResult(
                 success=True, balance=await self.get_balance(user_id), amount=0
             )
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            current = max(0, int(user_obj.get("counters", 0)))
+            if current < amount:
+                return SpendResult(success=False, balance=current, amount=amount)
+            new_bal = current - int(amount)
+            user_obj["counters"] = new_bal
+            if clean_username:
+                user_obj["username"] = clean_username
+            self.user_store.mark_dirty(user_id)
+            return SpendResult(success=True, balance=new_bal, amount=amount)
         if self.db is not None:
             return await asyncio.to_thread(
                 self._pg_try_spend, user_id, int(amount), clean_username

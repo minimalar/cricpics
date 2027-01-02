@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ import psycopg
 
 from config import SUPPORTED_FORMATS, settings
 from services.dataset_manager import write_json_atomic
+from services.user_store import UserStateStore, UserStoreError, new_card_uid
 from utils.validators import canonical_name_key, normalize_format, normalize_name
 
 if TYPE_CHECKING:
@@ -36,6 +38,7 @@ class GrantCardResult:
     format: str
     count: int
     is_new: bool
+    uid: str = ""
 
 
 def _read_collection_file(path: Path) -> dict[str, Any]:
@@ -60,20 +63,25 @@ def _read_collection_file(path: Path) -> dict[str, Any]:
 
 
 class CollectionManager:
-    """Manages persistent per-user, per-format cricket card ownership."""
+    """Manages per-user, per-format cricket card instances (`uid`) with RAM-first cache support."""
 
     def __init__(
         self,
         *,
         cards_file: Path | None = None,
         db: PostgresDatabase | None = None,
+        user_store: UserStateStore | None = None,
     ) -> None:
         self.db = db
+        self.user_store = user_store
         self.cards_file = (cards_file or settings.user_cards_file).resolve()
         self._lock = asyncio.Lock()
 
     def ensure_initialized(self) -> None:
         """Ensure PostgreSQL tables exist or create local `user_cards.json`."""
+        if self.user_store is not None:
+            self.user_store.ensure_initialized()
+            return
         if self.db is not None:
             self.db.ensure_schema()
             return
@@ -158,11 +166,35 @@ class CollectionManager:
         username: str | None = None,
         source: str = "spawn",
     ) -> GrantCardResult:
-        """Grant a `(player_name, format)` card to `user_id` and persist atomically."""
+        """Grant a new unique `uid` copy of `(player_name, format)` to `user_id`."""
         normalized_fmt = normalize_format(fmt)
         clean_name = normalize_name(player_name)
         target_key = canonical_name_key(clean_name)
         clean_username = username.lstrip("@").strip() if username else None
+
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            if clean_username:
+                user_obj["username"] = clean_username
+            new_uid = new_card_uid()
+            user_obj.setdefault("cards", []).append(
+                {"uid": new_uid, "name": clean_name, "format": normalized_fmt.upper()}
+            )
+            self.user_store.mark_dirty(user_id)
+            same_count = sum(
+                1
+                for c in user_obj["cards"]
+                if canonical_name_key(str(c.get("name", ""))) == target_key
+                and str(c.get("format", "")).casefold() == normalized_fmt
+            )
+            return GrantCardResult(
+                user_id=user_id,
+                player_name=clean_name,
+                format=normalized_fmt,
+                count=same_count,
+                is_new=(same_count == 1),
+                uid=new_uid,
+            )
 
         if self.db is not None:
             return await asyncio.to_thread(
@@ -177,6 +209,7 @@ class CollectionManager:
 
         uid_str = str(user_id)
         now_iso = datetime.now(timezone.utc).isoformat()
+        new_uid = new_card_uid()
 
         async with self._lock:
             store = _read_collection_file(self.cards_file)
@@ -193,6 +226,7 @@ class CollectionManager:
                 ):
                     new_count = int(card.get("count", 1)) + 1
                     card["count"] = new_count
+                    card.setdefault("uids", [new_card_uid() for _ in range(new_count - 1)]).append(new_uid)
                     card["last_acquired_at"] = now_iso
                     write_json_atomic(self.cards_file, store)
                     return GrantCardResult(
@@ -201,6 +235,7 @@ class CollectionManager:
                         format=normalized_fmt,
                         count=new_count,
                         is_new=False,
+                        uid=new_uid,
                     )
 
             cards.append(
@@ -208,6 +243,7 @@ class CollectionManager:
                     "name": clean_name,
                     "format": normalized_fmt,
                     "count": 1,
+                    "uids": [new_uid],
                     "acquired_at": now_iso,
                     "last_acquired_at": now_iso,
                     "source": source,
@@ -215,9 +251,10 @@ class CollectionManager:
             )
             write_json_atomic(self.cards_file, store)
             logger.info(
-                "Granted %s (%s) to user_id=%s via %s",
+                "Granted %s (%s) [uid=%s] to user_id=%s via %s",
                 clean_name,
                 normalized_fmt.upper(),
+                new_uid,
                 user_id,
                 source,
             )
@@ -227,12 +264,114 @@ class CollectionManager:
                 format=normalized_fmt,
                 count=1,
                 is_new=True,
+                uid=new_uid,
             )
 
+    async def get_card_instances(self, user_id: int) -> list[dict[str, str]]:
+        """Return raw per-copy lightweight card refs `[{"uid", "name", "format"}]`."""
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            return [
+                {
+                    "uid": str(c.get("uid") or new_card_uid()),
+                    "name": str(c.get("name", "")),
+                    "format": str(c.get("format", "")).upper(),
+                }
+                for c in (user_obj.get("cards") or [])
+                if isinstance(c, dict) and str(c.get("name", "")).strip()
+            ]
+
+        cards = await self.get_user_cards(user_id)
+        instances: list[dict[str, str]] = []
+        for c in cards:
+            cnt = max(1, int(c.get("count", 1)))
+            uids = list(c.get("uids") or [])
+            while len(uids) < cnt:
+                uids.append(uuid.uuid5(uuid.NAMESPACE_DNS, f"{user_id}:{c['name']}:{c['format']}:{len(uids)}").hex[:8])
+            for uid_val in uids[:cnt]:
+                instances.append(
+                    {
+                        "uid": str(uid_val),
+                        "name": str(c["name"]),
+                        "format": str(c["format"]).upper(),
+                    }
+                )
+        return instances
+
+    async def remove_card_instance(
+        self,
+        user_id: int,
+        card_uid: str,
+        *,
+        equipped_uids: set[str] | None = None,
+    ) -> dict[str, str]:
+        """Remove a specific unequipped copy (`uid`); raises CollectionError if equipped in Clubhouse."""
+        if equipped_uids and str(card_uid) in equipped_uids:
+            raise CollectionError(
+                "🔒 Cannot trade, sell, or reroll a card copy that is equipped in your Clubhouse!"
+            )
+
+        if self.user_store is not None:
+            try:
+                removed = await self.user_store.remove_card_instance(user_id, card_uid)
+                return {
+                    "uid": str(removed["uid"]),
+                    "name": str(removed["name"]),
+                    "format": str(removed["format"]).upper(),
+                }
+            except UserStoreError as exc:
+                raise CollectionError(str(exc)) from exc
+
+        async with self._lock:
+            store = _read_collection_file(self.cards_file)
+            user_entry = store["users"].get(str(user_id))
+            if not isinstance(user_entry, dict):
+                raise CollectionError("Card copy not found.")
+            cards: list[dict[str, Any]] = user_entry.get("cards", [])
+            for idx, entry in enumerate(cards):
+                uids = list(entry.get("uids") or [])
+                if card_uid in uids:
+                    uids.remove(card_uid)
+                    removed_info = {
+                        "uid": card_uid,
+                        "name": str(entry["name"]),
+                        "format": str(entry["format"]).upper(),
+                    }
+                    if not uids:
+                        cards.pop(idx)
+                    else:
+                        entry["uids"] = uids
+                        entry["count"] = len(uids)
+                    write_json_atomic(self.cards_file, store)
+                    return removed_info
+        raise CollectionError("Card copy not found.")
+
     async def get_user_cards(self, user_id: int) -> list[dict[str, Any]]:
-        """Return all cards owned by `user_id`, sorted by player name and format."""
+        """Return grouped cards owned by `user_id`, carrying `count` and instance `uids`."""
         fmt_order = {fmt: idx for idx, fmt in enumerate(SUPPORTED_FORMATS)}
-        if self.db is not None:
+        if self.user_store is not None:
+            user_obj = await self.user_store.get_user(user_id)
+            grouped: dict[tuple[str, str], dict[str, Any]] = {}
+            for raw in user_obj.get("cards") or []:
+                if not isinstance(raw, dict):
+                    continue
+                name = normalize_name(str(raw.get("name", "")))
+                fmt_l = str(raw.get("format", "")).strip().casefold()
+                if not name or not fmt_l:
+                    continue
+                uid_val = str(raw.get("uid") or new_card_uid())
+                gkey = (canonical_name_key(name), fmt_l)
+                if gkey not in grouped:
+                    grouped[gkey] = {
+                        "name": name,
+                        "format": fmt_l,
+                        "count": 0,
+                        "uids": [],
+                    }
+                grouped[gkey]["count"] += 1
+                grouped[gkey]["uids"].append(uid_val)
+            cards = list(grouped.values())
+        elif self.db is not None:
             cards = await asyncio.to_thread(self._pg_get_user_cards, user_id)
         else:
             uid_str = str(user_id)

@@ -137,6 +137,7 @@ class Settings:
     leagues_file: Path = BASE_DIR / "league_lobbies.json"
     pvp_matches_file: Path = BASE_DIR / "pvp_matches.json"
     draft_sessions_file: Path = BASE_DIR / "draft_sessions.json"
+    user_store_file: Path = BASE_DIR / "user_store.json"
     github_token: str = ""
     github_owner: str = "minimalar"
     github_repo: str = "cricpics"
@@ -208,6 +209,10 @@ class Settings:
         draft_sessions_file = (
             Path(draft_raw) if draft_raw else (BASE_DIR / "draft_sessions.json")
         )
+        store_raw = os.getenv("USER_STORE_FILE", "").strip()
+        user_store_file = (
+            Path(store_raw) if store_raw else (BASE_DIR / "user_store.json")
+        )
 
         thresholds = ThresholdConfig(
             batting_suitability=_parse_int_env("BATTING_SUITABILITY_THRESHOLD", 60),
@@ -265,7 +270,10 @@ class Settings:
             render_external_url=render_external_url,
             bot_mode=bot_mode,
             web_port=web_port,
-            database_url=os.getenv("DATABASE_URL", "").strip(),
+            database_url=(
+                os.getenv("AIVEN_DATABASE_URL", "").strip()
+                or os.getenv("DATABASE_URL", "").strip()
+            ),
             admins_file=admins_file,
             user_cards_file=user_cards_file,
             user_balances_file=user_balances_file,
@@ -276,6 +284,7 @@ class Settings:
             leagues_file=leagues_file,
             pvp_matches_file=pvp_matches_file,
             draft_sessions_file=draft_sessions_file,
+            user_store_file=user_store_file,
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
             github_owner=os.getenv("GITHUB_OWNER", "minimalar").strip() or "minimalar",
             github_repo=os.getenv("GITHUB_REPO", "cricpics").strip() or "cricpics",

@@ -168,6 +168,9 @@ async def _process_player_registration(
     record = parsed.to_record(upload_result.raw_url)
     try:
         saved_record = await dataset_manager.add_player(parsed.format, record)
+        from services.players_registry import upsert_master_player
+
+        upsert_master_player(parsed.format, saved_record, thresholds=cfg.thresholds)
     except DuplicatePlayerError:
         await github_uploader.delete_file(upload_result.remote_path, upload_result.sha)
         fmt_label = FORMAT_LABELS.get(parsed.format, parsed.format.upper())

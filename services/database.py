@@ -252,6 +252,20 @@ CREATE TABLE IF NOT EXISTS draft_sessions (
     state JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id BIGINT PRIMARY KEY,
+    username VARCHAR(120),
+    clubhouse_name VARCHAR(32) UNIQUE,
+    counters BIGINT NOT NULL DEFAULT 0,
+    cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+    clubhouse_squad JSONB NOT NULL DEFAULT '{}'::jsonb,
+    stats JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_clubhouse_compact
+    ON users (LOWER(REGEXP_REPLACE(clubhouse_name, E'\\s+', '', 'g')))
+    WHERE clubhouse_name IS NOT NULL AND TRIM(clubhouse_name) <> '';
 """
 
 

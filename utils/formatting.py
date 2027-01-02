@@ -366,73 +366,133 @@ def format_mycards_list(
     *,
     selected_format: str | None = None,
     owner_label: str | None = None,
+    equipped_uids: set[str] | None = None,
+    page: int = 0,
+    per_page: int = 10,
+    duplicates_only: bool = False,
+    roles_fallback: dict[tuple[str, str], str] | None = None,
 ) -> str:
-    """Format a user's owned cricket cards grouped cleanly without exposing ratings."""
-    filtered = (
-        [c for c in cards if str(c.get("format", "")).casefold() == selected_format]
-        if selected_format and selected_format in SUPPORTED_FORMATS
-        else list(cards)
+    """Format grouped `(name, format)` stacked cards cleanly without exposing ratings."""
+    text, _, _ = format_mycards_paginated(
+        cards,
+        selected_format=selected_format,
+        owner_label=owner_label,
+        equipped_uids=equipped_uids,
+        page=page,
+        per_page=per_page,
+        duplicates_only=duplicates_only,
+        roles_fallback=roles_fallback,
     )
+    return text
+
+
+def format_mycards_paginated(
+    cards: list[dict[str, Any]],
+    *,
+    selected_format: str | None = None,
+    owner_label: str | None = None,
+    equipped_uids: set[str] | None = None,
+    page: int = 0,
+    per_page: int = 10,
+    duplicates_only: bool = False,
+    roles_fallback: dict[tuple[str, str], str] | None = None,
+) -> tuple[str, int, int]:
+    """Return `(html_text, safe_page_0_idx, total_pages)` for `/mycards` stacked view."""
+    from services.players_registry import get_full_player
+
+    equipped = equipped_uids or set()
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        name = " ".join(str(card.get("name", "")).strip().split())
+        fmt_l = str(card.get("format", "")).strip().casefold()
+        if not name or not fmt_l:
+            continue
+        key = (name.casefold(), fmt_l)
+        entry = grouped.setdefault(
+            key, {"name": name, "format": fmt_l, "total_count": 0, "uids": []}
+        )
+        uids_list = card.get("uids")
+        if isinstance(uids_list, list) and uids_list:
+            entry["uids"].extend(str(u) for u in uids_list)
+            entry["total_count"] += max(1, int(card.get("count", len(uids_list))))
+        elif card.get("uid"):
+            entry["uids"].append(str(card["uid"]))
+            entry["total_count"] += 1
+        else:
+            cnt = max(1, int(card.get("count", 1)))
+            entry["total_count"] += cnt
+
+    items = list(grouped.values())
+    if duplicates_only:
+        items = [it for it in items if it["total_count"] > 1]
+    elif selected_format and selected_format in SUPPORTED_FORMATS:
+        items = [it for it in items if it["format"] == selected_format]
+
+    items.sort(key=lambda it: (it["name"].casefold(), it["format"]))
 
     title_who = f" — {html.escape(owner_label)}" if owner_label else ""
-    if not filtered:
-        if selected_format:
+    if not items:
+        if duplicates_only:
+            empty_msg = f"<b>My Cards{title_who} (Duplicates Only)</b>\n\nYou have no duplicate card copies yet."
+        elif selected_format:
             fmt_label = FORMAT_LABELS.get(selected_format, selected_format.upper())
-            return (
+            empty_msg = (
                 f"<b>My Cards{title_who} ({html.escape(fmt_label)})</b>\n\n"
                 f"You don't own any <b>{html.escape(fmt_label)}</b> cards yet."
             )
-        return (
-            f"<b>My Cards{title_who}</b>\n\n"
-            "You don't own any cricket cards yet.\n"
-            "Chat in groups to trigger spawns (every 30 of your messages or 100 group messages) "
-            "and claim drops!"
-        )
+        else:
+            empty_msg = (
+                f"<b>My Cards{title_who}</b>\n\n"
+                "You don't own any cricket cards yet.\n"
+                "Chat in groups to trigger spawns (every 30 of your messages or 100 group messages) "
+                "and claim drops!"
+            )
+        return empty_msg, 0, 1
 
-    grouped: dict[str, list[tuple[str, int]]] = {}
-    total_copies = 0
-    for card in filtered:
-        name = str(card.get("name", "Unknown")).strip()
-        fmt = str(card.get("format", "")).casefold()
-        count = max(1, int(card.get("count", 1)))
-        total_copies += count
-        grouped.setdefault(name, []).append((fmt, count))
+    total_entries = len(items)
+    total_copies = sum(it["total_count"] for it in items)
+    total_pages = max(1, (total_entries + max(1, per_page) - 1) // max(1, per_page))
+    safe_page = max(0, min(page, total_pages - 1))
+    page_items = items[safe_page * per_page : (safe_page + 1) * per_page]
 
-    unique_players = len(grouped)
-    unique_cards = len(filtered)
-    if selected_format:
-        fmt_label = FORMAT_LABELS.get(selected_format, selected_format.upper())
-        header = (
-            f"<b>My Cards{title_who} — {html.escape(fmt_label)}</b> "
-            f"({unique_cards} cards, {total_copies} total)"
-        )
+    if duplicates_only:
+        scope_tag = "Duplicates Only"
+    elif selected_format:
+        scope_tag = FORMAT_LABELS.get(selected_format, selected_format.upper())
     else:
-        header = (
-            f"<b>My Cards{title_who}</b> "
-            f"({unique_players} players, {unique_cards} cards, {total_copies} total)"
+        scope_tag = "All Formats"
+
+    header = (
+        f"<b>My Cards{title_who} — {html.escape(scope_tag)}</b> "
+        f"({total_entries} unique, {total_copies} total • Page {safe_page + 1}/{total_pages})"
+    )
+    lines = [header, ""]
+    fb_map = roles_fallback or {}
+    for it in page_items:
+        name = it["name"]
+        fmt_upper = it["format"].upper()
+        cnt = it["total_count"]
+        eq_count = sum(1 for u in it["uids"] if u in equipped)
+        master = get_full_player(name, fmt_upper)
+        role = (
+            str(master["role"])
+            if master and master.get("role")
+            else fb_map.get((name.casefold(), fmt_upper), "Player")
+        )
+        stack_str = f" ({cnt}x)" if cnt > 1 else ""
+        if eq_count > 0:
+            lock_str = f" 🔒 {eq_count} Equipped" if cnt > 1 else " 🔒"
+        else:
+            lock_str = ""
+        lines.append(
+            f"• <b>{html.escape(name)}</b> [{html.escape(fmt_upper)}]{stack_str} — "
+            f"{html.escape(role)}{lock_str}"
         )
 
-    lines = [header, ""]
-    for name in sorted(grouped, key=str.casefold):
-        fmt_parts = []
-        for fmt, count in grouped[name]:
-            label = FORMAT_LABELS.get(fmt, fmt.upper())
-            fmt_parts.append(f"{label} ×{count}" if count > 1 else label)
-        lines.append(f"• <b>{html.escape(name)}</b> — {', '.join(fmt_parts)}")
-
-    lines.extend(["", "<i>Tip:</i> Use <code>/flex &lt;player name&gt;</code> to view your card."])
-
-    message = "\n".join(lines)
-    if len(message) <= _TELEGRAM_TEXT_LIMIT:
-        return message
-
-    out_lines: list[str] = []
-    budget = _TELEGRAM_TEXT_LIMIT - 120
-    size = 0
-    for line in lines:
-        if size + len(line) + 1 > budget:
-            break
-        out_lines.append(line)
-        size += len(line) + 1
-    out_lines.append("\n<i>…list truncated. Filter by format to view more.</i>")
-    return "\n".join(out_lines)
+    lines.extend(["", "<i>Tip:</i> Use <code>/flex &lt;player name&gt;</code> to inspect your card."])
+    text = "\n".join(lines)
+    if len(text) > _TELEGRAM_TEXT_LIMIT:
+        text = text[: _TELEGRAM_TEXT_LIMIT - 20] + "…"
+    return text, safe_page, total_pages

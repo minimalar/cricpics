@@ -108,6 +108,9 @@ async def _execute_removal(
             removed = await dataset_manager.remove_player(fmt, player_name)
         except PlayerNotFoundError:
             continue
+        from services.players_registry import remove_master_player
+
+        remove_master_player(fmt, str(removed.get("name", player_name)))
         removed_formats.append(fmt)
         display_name = str(removed.get("name", display_name)).strip() or display_name
         img = str(removed.get("image", "")).strip()

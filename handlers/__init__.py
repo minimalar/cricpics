@@ -24,6 +24,7 @@ from services.market_manager import MarketManager
 from services.pvp_draft_manager import DraftManager, PvPManager
 from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
+from services.user_store import UserStateStore
 
 
 class CallbackDeduplicator:
@@ -172,7 +173,8 @@ def get_collection_manager(context: ContextTypes.DEFAULT_TYPE) -> CollectionMana
     if manager is None:
         cfg = get_settings(context)
         db = get_database(context)
-        manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
+        store = context.bot_data.get("user_store")
+        manager = CollectionManager(cards_file=cfg.user_cards_file, db=db, user_store=store)
         manager.ensure_initialized()
         context.bot_data["collection_manager"] = manager
     return manager
@@ -216,7 +218,8 @@ def get_currency_manager(context: ContextTypes.DEFAULT_TYPE) -> CurrencyManager:
     if manager is None:
         cfg = get_settings(context)
         db = get_database(context)
-        manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+        store = context.bot_data.get("user_store")
+        manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db, user_store=store)
         manager.ensure_initialized()
         context.bot_data["currency_manager"] = manager
     return manager
@@ -252,10 +255,12 @@ def get_clubhouse_manager(context: ContextTypes.DEFAULT_TYPE) -> ClubhouseManage
     if manager is None:
         cfg = get_settings(context)
         db = get_database(context)
+        store = context.bot_data.get("user_store")
         manager = ClubhouseManager(
             clubhouse_file=cfg.user_clubhouse_file,
             profiles_file=cfg.user_profiles_file,
             db=db,
+            user_store=store,
         )
         manager.ensure_initialized()
         context.bot_data["clubhouse_manager"] = manager
