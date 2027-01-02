@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import httpx
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
 from config import FORMAT_LABELS, Settings, settings
@@ -26,6 +26,12 @@ from handlers import (
     get_settings,
 )
 from services.collection_manager import CollectionError, CollectionManager
+from services.currency_manager import (
+    CurrencyError,
+    CurrencyManager,
+    format_counters,
+    roll_bonus_counters,
+)
 from services.database import PostgresDatabase
 from services.dataset_manager import DatasetError, DatasetManager
 from services.role_detection import analyze_player
@@ -291,14 +297,14 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await message.reply_text(
         f"🔍 <b>Search Started!</b>\n"
         f"{mention} is searching for a <b>{html.escape(role_label)}</b> card.\n"
-        f"⏳ Results will be delivered here in <b>{html.escape(duration_text)}</b>!",
+        f"⏳ Result will be sent to your <b>DM</b> in <b>{html.escape(duration_text)}</b>!",
         parse_mode=ParseMode.HTML,
     )
 
 
 def _resolve_runtime_deps(
     app_or_ctx: Any,
-) -> tuple[Settings, DatasetManager, CollectionManager, SearchManager]:
+) -> tuple[Settings, DatasetManager, CollectionManager, SearchManager, CurrencyManager]:
     bot_data = app_or_ctx.bot_data
     cfg: Settings = bot_data.get("settings") or settings
     db: PostgresDatabase | None = bot_data.get("database")
@@ -325,7 +331,13 @@ def _resolve_runtime_deps(
         sm.ensure_initialized()
         bot_data["search_manager"] = sm
 
-    return cfg, dm, cm, sm
+    cur: CurrencyManager | None = bot_data.get("currency_manager")
+    if cur is None:
+        cur = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+        cur.ensure_initialized()
+        bot_data["currency_manager"] = cur
+
+    return cfg, dm, cm, sm, cur
 
 
 def build_search_duel_keyboard(
@@ -518,14 +530,39 @@ async def _send_duel_message(
     )
 
 
+async def _deliver_with_dm_fallback(
+    bot: Bot,
+    job: PendingSearch,
+    sender: Any,
+) -> bool:
+    """Deliver search result to the user's DM (`job.user_id`), falling back to `job.chat_id` if DM fails."""
+    same_chat = job.chat_id == job.user_id
+    dm_reply = job.reply_to_message_id if same_chat else None
+    try:
+        await sender(job.user_id, dm_reply)
+        return True
+    except (Forbidden, BadRequest) as exc:
+        if same_chat:
+            raise
+        logger.info(
+            "Could not DM user_id=%s for search %s (%s); delivering to origin chat %s",
+            job.user_id,
+            job.search_id,
+            exc,
+            job.chat_id,
+        )
+        await sender(job.chat_id, job.reply_to_message_id)
+        return False
+
+
 async def process_due_searches(
     app_or_ctx: Any,
     *,
     limit: int = 10,
     rng: random.Random | None = None,
 ) -> int:
-    """Process any completed 1-hour `/search` jobs and deliver results via `bot`."""
-    cfg, dm, cm, sm = _resolve_runtime_deps(app_or_ctx)
+    """Process any completed 1-hour `/search` jobs and deliver results to user DM."""
+    cfg, dm, cm, sm, cur = _resolve_runtime_deps(app_or_ctx)
     bot: Bot = app_or_ctx.bot
 
     due_jobs = await sm.claim_due_searches(limit=limit)
@@ -546,23 +583,44 @@ async def process_due_searches(
             datasets, job.role_filter, thresholds=cfg.thresholds, rng=rng
         )
 
+        bonus_cash = roll_bonus_counters(
+            probability=0.35, min_amount=20, max_amount=50, rng=rng
+        )
+        if bonus_cash is not None:
+            try:
+                await cur.add_cash(job.user_id, bonus_cash, username=job.username)
+            except CurrencyError as exc:
+                logger.warning("Failed crediting search bonus Counters: %s", exc)
+                bonus_cash = None
+
+        bonus_note = (
+            f"\n💰 <b>Bonus Counters:</b> +{format_counters(bonus_cash)}!"
+            if bonus_cash
+            else ""
+        )
+
         try:
+            sent_to_dm = False
             if resolution.outcome == "not_found" or not resolution.cards:
                 await sm.finalize_search(
                     job.search_id,
                     status="not_found",
                     outcome="not_found",
                 )
-                await _send_reply_safe(
-                    bot,
-                    chat_id=job.chat_id,
-                    text=(
-                        f"🔍 <b>Search Complete ({html.escape(role_label)})</b>\n"
-                        f"Sorry {mention}, no matching card was found this time!\n"
-                        f"Try <code>/search {html.escape(job.role_filter)}</code> again."
-                    ),
-                    reply_to_message_id=job.reply_to_message_id,
-                )
+
+                async def _send_not_found(target_chat: int, reply_id: int | None) -> None:
+                    await _send_reply_safe(
+                        bot,
+                        chat_id=target_chat,
+                        text=(
+                            f"🔍 <b>Search Complete ({html.escape(role_label)})</b>\n"
+                            f"Sorry {mention}, no matching card was found this time!{bonus_note}\n"
+                            f"Try <code>/search {html.escape(job.role_filter)}</code> again."
+                        ),
+                        reply_to_message_id=reply_id,
+                    )
+
+                sent_to_dm = await _deliver_with_dm_fallback(bot, job, _send_not_found)
             elif resolution.outcome == "single":
                 card = resolution.cards[0]
                 p_name = str(card.player_record.get("name", "Player")).strip()
@@ -584,17 +642,21 @@ async def process_due_searches(
                 copies = f" (×{grant.count})" if grant.count > 1 else ""
                 header = (
                     f"🎉 🔍 <b>Search Complete ({html.escape(role_label)})!</b>\n"
-                    f"{mention} found <b>{html.escape(p_name)}</b> "
-                    f"(<b>{html.escape(fmt_label)}</b>){copies}!"
+                    f"Found card: <b>{html.escape(p_name)}</b> "
+                    f"(<b>{html.escape(fmt_label)}</b>){copies}!{bonus_note}"
                 )
-                await _send_card_with_spoiler(
-                    bot,
-                    chat_id=job.chat_id,
-                    card=card,
-                    header_html=header,
-                    cfg=cfg,
-                    reply_to_message_id=job.reply_to_message_id,
-                )
+
+                async def _send_single(target_chat: int, reply_id: int | None) -> None:
+                    await _send_card_with_spoiler(
+                        bot,
+                        chat_id=target_chat,
+                        card=card,
+                        header_html=header,
+                        cfg=cfg,
+                        reply_to_message_id=reply_id,
+                    )
+
+                sent_to_dm = await _deliver_with_dm_fallback(bot, job, _send_single)
             elif resolution.outcome == "duel":
                 card = resolution.cards[0]
                 duel_state = sm.create_initial_duel_state(card, rng=rng)
@@ -612,15 +674,19 @@ async def process_due_searches(
                     duel_state,
                     role_filter=job.role_filter,
                     cfg=cfg,
-                )
-                await _send_duel_message(
-                    bot,
-                    chat_id=job.chat_id,
-                    card=card,
-                    text=duel_text,
-                    reply_markup=build_search_duel_keyboard(job.search_id, 0),
-                    reply_to_message_id=job.reply_to_message_id,
-                )
+                ) + (bonus_note if bonus_note else "")
+
+                async def _send_duel(target_chat: int, reply_id: int | None) -> None:
+                    await _send_duel_message(
+                        bot,
+                        chat_id=target_chat,
+                        card=card,
+                        text=duel_text,
+                        reply_markup=build_search_duel_keyboard(job.search_id, 0),
+                        reply_to_message_id=reply_id,
+                    )
+
+                sent_to_dm = await _deliver_with_dm_fallback(bot, job, _send_duel)
             else:
                 cards = resolution.cards[:2]
                 await sm.finalize_search(
@@ -630,14 +696,6 @@ async def process_due_searches(
                     offered_cards=[c.to_dict() for c in cards],
                     chosen_index=None,
                 )
-                for idx, card in enumerate(cards, start=1):
-                    await _send_card_with_spoiler(
-                        bot,
-                        chat_id=job.chat_id,
-                        card=card,
-                        header_html=f"🃏 <b>Search Option {idx}</b>",
-                        cfg=cfg,
-                    )
 
                 p0 = html.escape(str(cards[0].player_record.get("name", "")).strip())
                 f0 = html.escape(FORMAT_LABELS.get(cards[0].format, cards[0].format.upper()))
@@ -645,18 +703,41 @@ async def process_due_searches(
                 f1 = html.escape(FORMAT_LABELS.get(cards[1].format, cards[1].format.upper()))
 
                 choice_text = (
-                    f"🔍 <b>Search Complete ({html.escape(role_label)}) for {mention}!</b>\n"
+                    f"🔍 <b>Search Complete ({html.escape(role_label)}) for {mention}!</b>{bonus_note}\n"
                     f"Two matching cards surfaced — choose <b>ONE</b> to keep:\n\n"
                     f"1️⃣ <b>{p0}</b> ({f0})\n"
                     f"2️⃣ <b>{p1}</b> ({f1})"
                 )
-                await _send_reply_safe(
-                    bot,
-                    chat_id=job.chat_id,
-                    text=choice_text,
-                    reply_markup=build_search_choice_keyboard(job.search_id, cards),
-                    reply_to_message_id=job.reply_to_message_id,
-                )
+
+                async def _send_choice(target_chat: int, reply_id: int | None) -> None:
+                    for idx, card in enumerate(cards, start=1):
+                        await _send_card_with_spoiler(
+                            bot,
+                            chat_id=target_chat,
+                            card=card,
+                            header_html=f"🃏 <b>Search Option {idx}</b>",
+                            cfg=cfg,
+                        )
+                    await _send_reply_safe(
+                        bot,
+                        chat_id=target_chat,
+                        text=choice_text,
+                        reply_markup=build_search_choice_keyboard(job.search_id, cards),
+                        reply_to_message_id=reply_id,
+                    )
+
+                sent_to_dm = await _deliver_with_dm_fallback(bot, job, _send_choice)
+
+            if sent_to_dm and job.chat_id != job.user_id:
+                try:
+                    await _send_reply_safe(
+                        bot,
+                        chat_id=job.chat_id,
+                        text=f"📬 {mention}, your 1-hour <b>{html.escape(role_label)}</b> search finished — check your DM!",
+                        reply_to_message_id=job.reply_to_message_id,
+                    )
+                except TelegramError:
+                    pass
             delivered += 1
         except (TelegramError, CollectionError, SearchStorageError) as exc:
             logger.exception(

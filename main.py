@@ -36,10 +36,16 @@ from handlers.collection import (
     mycards_command,
     mycards_filter_callback,
 )
+from handlers.clubhouse import clubhouse_callback, clubhouse_command
+from handlers.contracts import (
+    addcontract_command,
+    contracted_callback,
+    contracted_command,
+    settle_ended_auctions_and_notify,
+)
 from handlers.economy import (
     addcash_command,
     bal_command,
-    market_callback,
     market_command,
 )
 from handlers.editplayer import build_editplayer_conversation_handler
@@ -69,6 +75,8 @@ from handlers.spawn import (
 )
 from handlers.start import start_command
 from services.admin_manager import AdminManager
+from services.auction_manager import AuctionManager
+from services.clubhouse_manager import ClubhouseManager
 from services.collection_manager import CollectionManager
 from services.currency_manager import CurrencyManager
 from services.database import PostgresDatabase
@@ -88,7 +96,7 @@ async def _search_worker_loop(
     app_or_getter: Application | Callable[[], Awaitable[Application]],
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Periodically check and deliver completed 1-hour `/search` jobs."""
+    """Periodically check due 1-hour `/search` jobs and settled weekly auctions."""
     await asyncio.sleep(3.0)
     while stop_event is None or not stop_event.is_set():
         try:
@@ -96,6 +104,7 @@ async def _search_worker_loop(
                 await app_or_getter() if callable(app_or_getter) else app_or_getter
             )
             await process_due_searches(target_app)
+            await settle_ended_auctions_and_notify(target_app)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -212,6 +221,14 @@ def build_application(
     market_manager = MarketManager(market_file=cfg.market_file, db=active_db)
     market_manager.ensure_initialized()
 
+    auction_manager = AuctionManager(auctions_file=cfg.auctions_file, db=active_db)
+    auction_manager.ensure_initialized()
+
+    clubhouse_manager = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file, db=active_db
+    )
+    clubhouse_manager.ensure_initialized()
+
     github_uploader = GitHubUploader(app_settings=cfg)
 
     builder = (
@@ -239,6 +256,8 @@ def build_application(
     application.bot_data["search_manager"] = search_manager
     application.bot_data["currency_manager"] = currency_manager
     application.bot_data["market_manager"] = market_manager
+    application.bot_data["auction_manager"] = auction_manager
+    application.bot_data["clubhouse_manager"] = clubhouse_manager
     application.bot_data["github_uploader"] = github_uploader
     application.bot_data["callback_dedup"] = CallbackDeduplicator()
 
@@ -250,10 +269,13 @@ def build_application(
     application.add_handler(CommandHandler("search", search_command))
     application.add_handler(CommandHandler(["market", "marketplace"], market_command))
     application.add_handler(CommandHandler(["bal", "balance"], bal_command))
+    application.add_handler(CommandHandler("clubhouse", clubhouse_command))
+    application.add_handler(CommandHandler("contracted", contracted_command))
     application.add_handler(CommandHandler("win", win_command))
     application.add_handler(CommandHandler("players", players_command))
     application.add_handler(CommandHandler("cben", cben_command))
     application.add_handler(CommandHandler("addcash", addcash_command))
+    application.add_handler(CommandHandler("addcontract", addcontract_command))
     application.add_handler(CommandHandler("removeplayer", removeplayer_command))
     application.add_handler(CommandHandler("inspect", inspect_command))
     application.add_handler(CommandHandler("givecard", givecard_command))
@@ -314,8 +336,12 @@ def build_application(
     )
     application.add_handler(
         CallbackQueryHandler(
-            market_callback,
-            pattern=r"^mkt:\d+:\d{4}-\d{2}-\d{2}:(\d+|refresh)$",
+            contracted_callback, pattern=r"^ctr:\d+:[0-9a-f]{12}$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            clubhouse_callback, pattern=r"^ch:\d+:.+$"
         )
     )
     application.add_handler(build_addplayer_conversation_handler())

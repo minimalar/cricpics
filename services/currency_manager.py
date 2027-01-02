@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +41,20 @@ class SpendResult:
 def format_counters(amount: int) -> str:
     """Format Counters amount nicely with symbol (e.g., `1,250 💮`)."""
     return f"{int(amount):,} {CURRENCY_SYMBOL}"
+
+
+def roll_bonus_counters(
+    *,
+    probability: float = 0.35,
+    min_amount: int = 20,
+    max_amount: int = 50,
+    rng: random.Random | Any = None,
+) -> int | None:
+    """Occasionally award bonus Counters in `[min_amount, max_amount]` (`20–50 💮`)."""
+    rand = rng or random
+    if rand.random() >= probability:
+        return None
+    return int(rand.randint(min_amount, max_amount))
 
 
 def _read_balances_file(path: Path) -> dict[str, Any]:

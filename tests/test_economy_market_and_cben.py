@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from telegram.constants import ChatType
 from telegram.error import BadRequest
 
 from config import Settings
@@ -22,15 +23,17 @@ from handlers.admin import (
 from handlers.economy import (
     addcash_command,
     bal_command,
-    market_callback,
     market_command,
 )
 from services.admin_manager import AdminManager
 from services.collection_manager import CollectionManager
-from services.currency_manager import CurrencyManager
+from services.currency_manager import CurrencyManager, roll_bonus_counters
 from services.dataset_manager import DatasetManager
 from services.market_manager import (
     IST,
+    MARKET_MAX_PRICE,
+    MARKET_MIN_PRICE,
+    MARKET_REROLL_COST,
     MarketManager,
     current_ist_date,
     seconds_until_ist_midnight,
@@ -78,6 +81,7 @@ def _build_ctx(tmp_path: Path, *, owner_id: int = 7074080974):
     cfg = Settings(
         telegram_bot_token="123456:TESTTOKEN",
         owner_id=owner_id,
+        webapp_url="https://cricpics.onrender.com/webapp",
         admins_file=admins_file,
         user_cards_file=cards_file,
         user_balances_file=balances_file,
@@ -158,7 +162,7 @@ async def test_bal_and_strictly_owner_only_addcash(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_market_ist_midnight_rotation_and_purchases(tmp_path: Path) -> None:
+async def test_market_web_only_pricing_800_1500_reroll_and_ist_midnight(tmp_path: Path) -> None:
     # Verify IST boundary calculation (23:55 IST vs 00:05 IST next day)
     t_before = datetime(2027, 1, 2, 23, 55, 0, tzinfo=IST)
     t_after = datetime(2027, 1, 3, 0, 5, 0, tzinfo=IST)
@@ -169,13 +173,11 @@ async def test_market_ist_midnight_rotation_and_purchases(tmp_path: Path) -> Non
     ctx = _build_ctx(tmp_path)
     dm: DatasetManager = ctx.bot_data["dataset_manager"]
     mkt: MarketManager = ctx.bot_data["market_manager"]
-    cur: CurrencyManager = ctx.bot_data["currency_manager"]
-    cm: CollectionManager = ctx.bot_data["collection_manager"]
 
-    # Add 10 distinct players so Day 1 (5 cards) and Day 2 (5 cards) don't overlap!
-    for idx in range(10):
+    # Add 12 distinct players so Day 1, Day 2, and Rerolls have non-overlapping choices
+    for idx in range(12):
         fmt = ("odi", "test", "t20", "ipl")[idx % 4]
-        await dm.add_player(fmt, _player(f"Player {idx}", bat3=80 + idx))
+        await dm.add_player(fmt, _player(f"Player {idx}", bat3=70 + (idx * 2)))
 
     datasets = await dm.read_all_formats()
     day1 = await mkt.get_daily_market(datasets, target_date=date(2027, 1, 2))
@@ -183,69 +185,58 @@ async def test_market_ist_midnight_rotation_and_purchases(tmp_path: Path) -> Non
     day2 = await mkt.get_daily_market(datasets, target_date=date(2027, 1, 3))
 
     assert len(day1.slots) == 5
+    for slot in day1.slots:
+        assert MARKET_MIN_PRICE <= slot.price <= MARKET_MAX_PRICE
     assert [s.player_name for s in day1.slots] == [s.player_name for s in day1_again.slots]
     assert len(day2.slots) == 5
     assert {s.player_name for s in day1.slots}.isdisjoint({s.player_name for s in day2.slots})
 
-    # Live /market UI + buying a card
+    # Reroll keeps already-bought slots (e.g., slot 0 & slot 2) and changes unbought slots
+    user_id = 555
+    rerolled = await mkt.reroll_unbought_slots(
+        user_id,
+        datasets,
+        target_date=date(2027, 1, 2),
+        purchased_slots={0, 2},
+    )
+    assert rerolled.slots[0].player_name == day1.slots[0].player_name
+    assert rerolled.slots[2].player_name == day1.slots[2].player_name
+    unbought_changed = {
+        rerolled.slots[i].player_name for i in (1, 3, 4)
+    }.isdisjoint({day1.slots[i].player_name for i in (1, 3, 4)})
+    assert unbought_changed
+    assert MARKET_REROLL_COST == 1000
+
+    # Reading market for user 555 returns rerolled lineup, while user 999 still sees base day1
+    u555_market = await mkt.get_daily_market(datasets, target_date=date(2027, 1, 2), user_id=555)
+    u999_market = await mkt.get_daily_market(datasets, target_date=date(2027, 1, 2), user_id=999)
+    assert [s.player_name for s in u555_market.slots] == [s.player_name for s in rerolled.slots]
+    assert [s.player_name for s in u999_market.slots] == [s.player_name for s in day1.slots]
+
+    # /market in DM sends Web App launch buttons (NO inline chat card buy buttons!)
     shopper = SimpleNamespace(id=555, username="buyer", first_name="Buyer", full_name="Buyer")
-    other = SimpleNamespace(id=666, username="other", first_name="Other", full_name="Other")
-    m_msg = SimpleNamespace(chat_id=-1001, message_id=10, reply_text=AsyncMock())
-    await market_command(SimpleNamespace(effective_user=shopper, effective_message=m_msg), ctx)
-    text = m_msg.reply_text.call_args.args[0]
+    m_msg = SimpleNamespace(chat_id=shopper.id, message_id=10, reply_text=AsyncMock())
+    await market_command(
+        SimpleNamespace(
+            effective_user=shopper,
+            effective_chat=SimpleNamespace(id=shopper.id, type=ChatType.PRIVATE),
+            effective_message=m_msg,
+        ),
+        ctx,
+    )
     markup = m_msg.reply_text.call_args.kwargs["reply_markup"]
-    assert "00:00 AM IST" in text
-    assert "💮" in text
-    # Check ratings aren't leaked into card entries
-    slot0_cb = markup.inline_keyboard[0][0].callback_data
-    slot0 = (await mkt.get_daily_market(datasets, target_date=current_ist_date())).slots[0]
+    btns = [b for r in markup.inline_keyboard for b in r]
+    assert all(b.web_app is not None and b.callback_data is None for b in btns)
+    assert any("tab=market" in b.web_app.url for b in btns)
 
-    # Other user cannot click someone else's shop panel
-    other_q = SimpleNamespace(
-        id="mkt-steal",
-        data=slot0_cb,
-        from_user=other,
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-    )
-    await market_callback(SimpleNamespace(callback_query=other_q), ctx)
-    assert other_q.answer.call_args.kwargs.get("show_alert") is True
+    # Bonus counter helper produces amounts in [20, 50]
+    class _FixedRng:
+        def random(self) -> float:
+            return 0.0
+        def randint(self, a: int, b: int) -> int:
+            return (a + b) // 2
 
-    # Insufficient balance fails safely
-    broke_q = SimpleNamespace(
-        id="mkt-broke",
-        data=slot0_cb,
-        from_user=shopper,
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-    )
-    await market_callback(SimpleNamespace(callback_query=broke_q), ctx)
-    assert "not enough counters" in broke_q.answer.call_args.args[0].casefold()
-    assert len(await cm.get_user_cards(shopper.id)) == 0
-
-    # Grant exact cash -> buy succeeds cleanly -> second click on same slot blocked!
-    await cur.add_cash(shopper.id, slot0.price + 100, username=shopper.username)
-    buy_q = SimpleNamespace(
-        id="mkt-buy",
-        data=slot0_cb,
-        from_user=shopper,
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-    )
-    await market_callback(SimpleNamespace(callback_query=buy_q), ctx)
-    assert await cur.get_balance(shopper.id) == 100
-    assert await cm.user_owns_player(shopper.id, slot0.player_name)
-
-    dup_q = SimpleNamespace(
-        id="mkt-dup",
-        data=slot0_cb,
-        from_user=shopper,
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-    )
-    await market_callback(SimpleNamespace(callback_query=dup_q), ctx)
-    assert dup_q.answer.call_args.kwargs.get("show_alert") is True
-    assert await cur.get_balance(shopper.id) == 100
+    assert roll_bonus_counters(min_amount=20, max_amount=50, rng=_FixedRng()) == 35
 
 
 @pytest.mark.asyncio

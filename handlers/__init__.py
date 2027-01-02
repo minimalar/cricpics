@@ -12,6 +12,8 @@ from telegram.ext import ContextTypes
 
 from config import Settings, settings
 from services.admin_manager import AdminManager
+from services.auction_manager import AuctionManager
+from services.clubhouse_manager import ClubhouseManager
 from services.collection_manager import CollectionManager
 from services.currency_manager import CurrencyManager
 from services.database import PostgresDatabase
@@ -227,4 +229,28 @@ def get_market_manager(context: ContextTypes.DEFAULT_TYPE) -> MarketManager:
         manager = MarketManager(market_file=cfg.market_file, db=db)
         manager.ensure_initialized()
         context.bot_data["market_manager"] = manager
+    return manager
+
+
+def get_auction_manager(context: ContextTypes.DEFAULT_TYPE) -> AuctionManager:
+    """Retrieve shared `AuctionManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("auction_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = AuctionManager(auctions_file=cfg.auctions_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["auction_manager"] = manager
+    return manager
+
+
+def get_clubhouse_manager(context: ContextTypes.DEFAULT_TYPE) -> ClubhouseManager:
+    """Retrieve shared `ClubhouseManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("clubhouse_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = ClubhouseManager(clubhouse_file=cfg.user_clubhouse_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["clubhouse_manager"] = manager
     return manager

@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 DAILY_MARKET_SLOTS = 5
+MARKET_MIN_PRICE = 800
+MARKET_MAX_PRICE = 1500
+MARKET_REROLL_COST = 1000
 
 
 class MarketError(RuntimeError):
@@ -52,7 +55,7 @@ def seconds_until_ist_midnight(now: datetime | None = None) -> int:
 
 
 def compute_card_price(player: dict[str, Any]) -> int:
-    """Compute a consistent Counters (💮) price tier from internal capabilities."""
+    """Compute a Counters (💮) price in `[800, 1500]` from internal capabilities."""
     bat_map = player.get("batting_positions", {})
     max_bat = max((float(v) for v in bat_map.values()), default=0.0) if isinstance(bat_map, dict) else 0.0
     bowl_styles = player.get("bowling", {}).get("styles", {}) if isinstance(player.get("bowling"), dict) else {}
@@ -60,15 +63,15 @@ def compute_card_price(player: dict[str, Any]) -> int:
     wk = float(player.get("wicketkeeping", 0))
     peak = max(max_bat, max_bowl, wk)
 
-    if max_bat >= 80 and max_bowl >= 80:
-        return 500
+    if (max_bat >= 80 and max_bowl >= 80) or peak >= 96:
+        return 1500
     if peak >= 92:
-        return 450
+        return 1300
     if peak >= 85:
-        return 350
+        return 1100
     if peak >= 75:
-        return 250
-    return 150
+        return 950
+    return 800
 
 
 @dataclass(frozen=True)
@@ -99,7 +102,7 @@ class MarketSlot:
             format=str(data.get("format", "")).strip().casefold(),
             player_name=str(data.get("player_name", "")).strip(),
             role_label=str(data.get("role_label", "")).strip(),
-            price=max(1, int(data.get("price", 150))),
+            price=max(MARKET_MIN_PRICE, min(MARKET_MAX_PRICE, int(data.get("price", 950)))),
             player_record=copy.deepcopy(data.get("player_record", {})),
         )
 
@@ -114,14 +117,14 @@ class DailyMarket:
 
 def _read_market_file(path: Path) -> dict[str, Any]:
     if not path.exists():
-        return {"days": {}, "purchases": {}}
+        return {"days": {}, "purchases": {}, "overrides": {}}
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise MarketError(f"Unable to read market file '{path.name}': {exc}") from exc
 
     if not raw.strip():
-        return {"days": {}, "purchases": {}}
+        return {"days": {}, "purchases": {}, "overrides": {}}
 
     try:
         data = json.loads(raw)
@@ -132,6 +135,7 @@ def _read_market_file(path: Path) -> dict[str, Any]:
         raise MarketError(f"Invalid structure in '{path.name}'.")
     data.setdefault("days", {})
     data.setdefault("purchases", {})
+    data.setdefault("overrides", {})
     return data
 
 
@@ -235,19 +239,38 @@ class MarketManager:
             return
         self.market_file.parent.mkdir(parents=True, exist_ok=True)
         if not self.market_file.exists():
-            write_json_atomic(self.market_file, {"days": {}, "purchases": {}})
+            write_json_atomic(
+                self.market_file, {"days": {}, "purchases": {}, "overrides": {}}
+            )
 
     def _pg_get_or_create_daily_market(
         self,
         datasets: dict[str, list[dict[str, Any]]],
         target_date: date,
         thresholds: ThresholdConfig | None,
+        user_id: int | None,
     ) -> DailyMarket:
         assert self.db is not None
         prev_date = target_date - timedelta(days=1)
         try:
             with self.db.connection() as conn:
                 with conn.cursor() as cur:
+                    if user_id is not None:
+                        cur.execute(
+                            """
+                            SELECT items
+                            FROM user_market_overrides
+                            WHERE user_id = %s AND market_date = %s
+                            """,
+                            (user_id, target_date),
+                        )
+                        ov_row = cur.fetchone()
+                        if ov_row is not None and isinstance(ov_row[0], list) and ov_row[0]:
+                            return DailyMarket(
+                                market_date=target_date,
+                                slots=[MarketSlot.from_dict(item) for item in ov_row[0]],
+                            )
+
                     cur.execute(
                         "SELECT items FROM daily_market WHERE market_date = %s",
                         (target_date,),
@@ -303,18 +326,28 @@ class MarketManager:
         *,
         target_date: date | None = None,
         thresholds: ThresholdConfig | None = None,
+        user_id: int | None = None,
     ) -> DailyMarket:
-        """Return today's 5 market cards (rotating cleanly each IST day at 00:00 AM)."""
+        """Return today's 5 market cards (applying `user_id` rerolls when present)."""
         day = target_date or current_ist_date()
         if self.db is not None:
             return await asyncio.to_thread(
-                self._pg_get_or_create_daily_market, datasets, day, thresholds
+                self._pg_get_or_create_daily_market, datasets, day, thresholds, user_id
             )
 
         day_key = day.isoformat()
         prev_key = (day - timedelta(days=1)).isoformat()
         async with self._lock:
             data = _read_market_file(self.market_file)
+            if user_id is not None:
+                ov_key = f"{user_id}:{day_key}"
+                ov_items = data["overrides"].get(ov_key)
+                if isinstance(ov_items, list) and ov_items:
+                    return DailyMarket(
+                        market_date=day,
+                        slots=[MarketSlot.from_dict(item) for item in ov_items],
+                    )
+
             existing = data["days"].get(day_key)
             if isinstance(existing, list) and existing:
                 return DailyMarket(
@@ -333,6 +366,138 @@ class MarketManager:
                 data["days"][day_key] = [s.to_dict() for s in slots]
                 write_json_atomic(self.market_file, data)
             return DailyMarket(market_date=day, slots=slots)
+
+    def _build_rerolled_slots(
+        self,
+        current: DailyMarket,
+        datasets: dict[str, list[dict[str, Any]]],
+        purchased_slots: set[int],
+        *,
+        thresholds: ThresholdConfig | None,
+        rng: random.Random | Any,
+    ) -> list[MarketSlot]:
+        kept_slots: dict[int, MarketSlot] = {
+            slot.slot_index: slot
+            for slot in current.slots
+            if slot.slot_index in purchased_slots
+        }
+        excluded_pairs = {
+            (canonical_name_key(slot.player_name), slot.format)
+            for slot in current.slots
+        }
+
+        pool: list[tuple[str, dict[str, Any], str]] = []
+        for fmt in SUPPORTED_FORMATS:
+            for rec in datasets.get(fmt, []):
+                analysis = analyze_player(rec, thresholds=thresholds)
+                pool.append((fmt, rec, analysis.role))
+
+        if not pool:
+            return list(current.slots)
+
+        fresh = [
+            entry
+            for entry in pool
+            if (canonical_name_key(str(entry[1].get("name", ""))), entry[0]) not in excluded_pairs
+        ]
+        fallback = [entry for entry in pool if entry not in fresh]
+        rand = rng or random
+        rand.shuffle(fresh)
+        rand.shuffle(fallback)
+
+        kept_names = {canonical_name_key(s.player_name) for s in kept_slots.values()}
+        candidates = [*fresh, *fallback]
+
+        def _pick_replacement(slot_idx: int) -> MarketSlot | None:
+            for idx, (fmt, rec, role_label) in enumerate(candidates):
+                n_key = canonical_name_key(str(rec.get("name", "")))
+                if n_key in kept_names:
+                    continue
+                kept_names.add(n_key)
+                candidates.pop(idx)
+                return MarketSlot(
+                    slot_index=slot_idx,
+                    format=fmt,
+                    player_name=str(rec.get("name", "")).strip(),
+                    role_label=role_label,
+                    price=compute_card_price(rec),
+                    player_record=copy.deepcopy(rec),
+                )
+            if candidates:
+                fmt, rec, role_label = candidates.pop(0)
+                return MarketSlot(
+                    slot_index=slot_idx,
+                    format=fmt,
+                    player_name=str(rec.get("name", "")).strip(),
+                    role_label=role_label,
+                    price=compute_card_price(rec),
+                    player_record=copy.deepcopy(rec),
+                )
+            return None
+
+        result: list[MarketSlot] = []
+        for slot in current.slots:
+            if slot.slot_index in kept_slots:
+                result.append(kept_slots[slot.slot_index])
+            else:
+                rep = _pick_replacement(slot.slot_index)
+                result.append(rep if rep is not None else slot)
+        return result
+
+    def _pg_save_user_override(
+        self, user_id: int, market_date: date, slots: list[MarketSlot]
+    ) -> None:
+        assert self.db is not None
+        payload = [s.to_dict() for s in slots]
+        try:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO user_market_overrides (user_id, market_date, items, updated_at)
+                        VALUES (%s, %s, %s, NOW())
+                        ON CONFLICT (user_id, market_date) DO UPDATE SET
+                            items = EXCLUDED.items,
+                            updated_at = NOW()
+                        """,
+                        (user_id, market_date, Jsonb(payload)),
+                    )
+                conn.commit()
+        except psycopg.Error as exc:
+            raise MarketError(f"Failed saving market reroll override: {exc}") from exc
+
+    async def reroll_unbought_slots(
+        self,
+        user_id: int,
+        datasets: dict[str, list[dict[str, Any]]],
+        *,
+        target_date: date | None = None,
+        purchased_slots: set[int] | None = None,
+        thresholds: ThresholdConfig | None = None,
+        rng: random.Random | None = None,
+    ) -> DailyMarket:
+        """Replace only unbought slots in today's market for `user_id`."""
+        day = target_date or current_ist_date()
+        current = await self.get_daily_market(
+            datasets, target_date=day, thresholds=thresholds, user_id=user_id
+        )
+        bought = purchased_slots or set()
+        if not current.slots:
+            return current
+
+        new_slots = self._build_rerolled_slots(
+            current, datasets, bought, thresholds=thresholds, rng=rng
+        )
+        if self.db is not None:
+            await asyncio.to_thread(self._pg_save_user_override, user_id, day, new_slots)
+        else:
+            ov_key = f"{user_id}:{day.isoformat()}"
+            async with self._lock:
+                data = _read_market_file(self.market_file)
+                data["overrides"][ov_key] = [s.to_dict() for s in new_slots]
+                write_json_atomic(self.market_file, data)
+
+        return DailyMarket(market_date=day, slots=new_slots)
 
     def _pg_get_user_purchased_slots(self, user_id: int, market_date: date) -> set[int]:
         assert self.db is not None

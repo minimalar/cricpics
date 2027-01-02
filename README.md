@@ -126,10 +126,12 @@ Because both Vercel and Wispbyte connect to the same **Aiven PostgreSQL** databa
 - `/start` — Welcome message and public command guide
 - `/flex <player name>` — View a player's flex card (only for cards you own)
 - `/mycards [format]` — View all cards in your collection
-- `/search <wicketkeeper|bowler|batter|all rounder>` — Start a 1-hour search for a card by role (may return 1 card, 2 cards to choose from, an interactive 3-Ball Over duel, or not found)
-- `/market` (`/marketplace`) — Daily Sport Marketplace (5 cards/day rotating at 00:00 AM IST)
+- `/search <wicketkeeper|bowler|batter|all rounder>` — Start a 1-hour search (works in DM too; delivers card/choice/3-Ball duel to your DM + chance of 20–50 💮 bonus Counters)
+- `/market` (`/marketplace`) — Open the Web Sport Marketplace (5 cards/day rotating 00:00 AM IST, priced 800–1,500 💮; reroll unbought cards for 1,000 💮) & weekly Live Auction Room
 - `/bal` / `/balance` — View your Counters (💮) cash balance
-- `/win <cricketer name>` — Claim an active group card drop
+- `/clubhouse` — Manage your Cricket squad (Starting XI up to 11 + 1 Impact Player + up to 3 Substitutes)
+- `/contracted` — Unpack won auction contracts into 4 random player cards
+- `/win <cricketer name>` — Claim an active group card drop (chance of 20–50 💮 bonus Counters)
 - `/players [format]` — Browse registered players across formats
 - `/cben` — Admin-only control panel listing all bot, admin, and owner commands
 - `/addplayer` — Owner & promoted-admin registration by sending a player photo with a structured caption
@@ -139,6 +141,7 @@ Because both Vercel and Wispbyte connect to the same **Aiven PostgreSQL** databa
 - `/givecard <player> [format|ALL]` — Owner & admin command to grant cards for testing
 - `/testspawn [gc] [options|win]` — Owner & admin command to trigger a test drop in a group
 - `/addcash <user_id|@username|reply> <amount>` — Owner-only command to add Counters (💮) cash
+- `/addcontract <title>` — Owner-only command to add/customize weekly auction contract packs (10/week Sun–Sat)
 - `/promote <user_id>` (or reply to message) — Owner-only command to grant admin access
 - `/demote <user_id|@username>` (or reply to message) — Owner-only command to revoke admin access
 - `/admins` — List the bot owner and promoted administrators

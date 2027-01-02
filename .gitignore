@@ -5,6 +5,8 @@ admins.json
 user_cards.json
 user_balances.json
 daily_market.json
+auctions.json
+user_clubhouse.json
 
 # Python
 __pycache__/

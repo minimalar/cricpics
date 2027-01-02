@@ -1,44 +1,30 @@
-"""Economy & Sport Marketplace handlers: /bal, /balance, /addcash, and /market."""
+"""Economy & Web-only Sport Marketplace handlers: /bal, /balance, /addcash, and /market."""
 
 from __future__ import annotations
 
 import html
 import logging
-from datetime import datetime, timezone
+from urllib.parse import urlencode
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram.constants import ChatType, ParseMode
 from telegram.ext import ContextTypes
 
-from config import FORMAT_LABELS
-from handlers import (
-    get_admin_manager,
-    get_callback_dedup,
-    get_collection_manager,
-    get_currency_manager,
-    get_dataset_manager,
-    get_market_manager,
-    get_settings,
-)
+from handlers import get_admin_manager, get_currency_manager, get_settings
 from handlers.admin import _format_user_label, _resolve_target_user
-from services.admin_manager import AdminStorageError
-from services.collection_manager import CollectionError
 from services.currency_manager import CURRENCY_SYMBOL, CurrencyError, format_counters
-from services.dataset_manager import DatasetError
-from services.market_manager import (
-    DAILY_MARKET_SLOTS,
-    IST,
-    DailyMarket,
-    MarketError,
-    current_ist_date,
-    seconds_until_ist_midnight,
-)
-from services.search_manager import format_remaining_duration
 
 logger = logging.getLogger(__name__)
 
 _MAX_ADDCASH_AMOUNT = 10_000_000
+
+
+def _tab_webapp_url(base_url: str, tab: str) -> str:
+    clean = base_url.strip()
+    if not clean:
+        return ""
+    sep = "&" if "?" in clean else "?"
+    return f"{clean}{sep}{urlencode({'tab': tab})}"
 
 
 async def bal_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -70,7 +56,7 @@ async def bal_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await message.reply_text(
         f"💳 <b>{label}'s Wallet</b>\n"
         f"<b>Counters:</b> <code>{format_counters(balance)}</code>\n\n"
-        "<i>Spend Counters in the daily Sport Marketplace with</i> <code>/market</code>.",
+        "<i>Spend Counters in the Web Sport Marketplace (</i><code>/market</code><i>) or Live Auction Room!</i>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -193,255 +179,68 @@ async def addcash_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
-def _format_market_text(
-    market: DailyMarket,
-    *,
-    balance: int,
-    purchased_slots: set[int],
-    now: datetime | None = None,
-) -> str:
-    ref = now.astimezone(IST) if now is not None else datetime.now(IST)
-    reset_in = format_remaining_duration(seconds_until_ist_midnight(ref))
-    date_label = market.market_date.strftime("%d %b %Y")
-    lines = [
-        f"🏟 <b>Sport Marketplace</b> — <b>{date_label}</b>",
-        f"🔄 <i>Daily refresh at 00:00 AM IST (in {html.escape(reset_in)})</i>",
-        f"💳 <b>Your Balance:</b> <code>{format_counters(balance)}</code>",
-        "",
-    ]
-
-    if not market.slots:
-        lines.append(
-            "<i>No cards are available in the database yet. Ask an admin to add players!</i>"
-        )
-        return "\n".join(lines)
-
-    for slot in market.slots[:DAILY_MARKET_SLOTS]:
-        fmt_label = FORMAT_LABELS.get(slot.format, slot.format.upper())
-        status = " ✅ <i>Purchased</i>" if slot.slot_index in purchased_slots else ""
-        lines.append(
-            f"<b>{slot.slot_index + 1}. {html.escape(slot.player_name)}</b> "
-            f"(<b>{html.escape(fmt_label)}</b>) — {html.escape(slot.role_label)}\n"
-            f"   💰 Price: <b>{format_counters(slot.price)}</b>{status}"
-        )
-
-    lines.extend(["", "<i>Tap a card below to purchase with your Counters!</i>"])
-    return "\n".join(lines)
-
-
-def _build_market_keyboard(
-    user_id: int,
-    market: DailyMarket,
-    *,
-    purchased_slots: set[int],
-) -> InlineKeyboardMarkup:
-    date_iso = market.market_date.isoformat()
-    rows: list[list[InlineKeyboardButton]] = []
-    for slot in market.slots[:DAILY_MARKET_SLOTS]:
-        fmt_label = FORMAT_LABELS.get(slot.format, slot.format.upper())
-        if slot.slot_index in purchased_slots:
-            label = f"✅ #{slot.slot_index + 1} {slot.player_name} ({fmt_label}) — Bought"
-        else:
-            label = (
-                f"🛒 #{slot.slot_index + 1} {slot.player_name} ({fmt_label}) "
-                f"• {slot.price} {CURRENCY_SYMBOL}"
-            )
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=label,
-                    callback_data=f"mkt:{user_id}:{date_iso}:{slot.slot_index}",
-                )
-            ]
-        )
-
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text="🔄 Refresh Marketplace",
-                callback_data=f"mkt:{user_id}:{date_iso}:refresh",
-            )
-        ]
-    )
-    return InlineKeyboardMarkup(rows)
-
-
 async def market_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle `/market` and `/marketplace` showing 5 daily cards rotating 00:00 AM IST."""
+    """Handle `/market` and `/marketplace` by directing users to the Web Marketplace."""
     message = update.effective_message
     user = update.effective_user
+    chat = update.effective_chat
     if message is None or user is None:
         return
 
     cfg = get_settings(context)
-    dataset_manager = get_dataset_manager(context)
-    market_manager = get_market_manager(context)
     currency_manager = get_currency_manager(context)
-
     try:
-        datasets = await dataset_manager.read_all_formats()
-        market = await market_manager.get_daily_market(
-            datasets, thresholds=cfg.thresholds
-        )
         balance = await currency_manager.get_balance(user.id)
-        purchased = await market_manager.get_user_purchased_slots(
-            user.id, market.market_date
-        )
-    except (DatasetError, MarketError, CurrencyError) as exc:
-        logger.error("Failed loading /market: %s", exc)
-        await message.reply_text("❌ Unable to load the Sport Marketplace right now.")
-        return
+    except CurrencyError:
+        balance = 0
 
-    text = _format_market_text(market, balance=balance, purchased_slots=purchased)
-    markup = _build_market_keyboard(user.id, market, purchased_slots=purchased)
-    await message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=markup,
+    is_private = chat is not None and chat.type == ChatType.PRIVATE
+    text = (
+        "🏟 <b>Sport Marketplace &amp; Live Auction Room (Web Only)</b>\n\n"
+        f"💳 <b>Your Balance:</b> <code>{format_counters(balance)}</code>\n\n"
+        "• <b>Daily Shop:</b> 5 different cards per day (<b>800–1,500 💮</b>), resets at <b>00:00 AM IST</b>\n"
+        "• <b>Reroll Market:</b> Change unbought cards for <b>1,000 💮</b>\n"
+        "• <b>Live Auction Room:</b> 10 weekly contracts (Sun–Sat), bid <b>1,000–10,000 💮</b> on up to 4 contracts!"
     )
 
-
-async def market_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle `mkt:<user_id>:<YYYY-MM-DD>:<slot|refresh>` Sport Marketplace buttons."""
-    query = update.callback_query
-    if query is None or not query.data:
+    if cfg.webapp_url and is_private:
+        market_url = _tab_webapp_url(cfg.webapp_url, "market")
+        auction_url = _tab_webapp_url(cfg.webapp_url, "auction")
+        markup = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🏟 Open Sport Marketplace (Web)", web_app=WebAppInfo(url=market_url))],
+                [InlineKeyboardButton("🔨 Open Live Auction Room (Web)", web_app=WebAppInfo(url=auction_url))],
+            ]
+        )
+        await message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
         return
 
-    dedup = get_callback_dedup(context)
-    if not await dedup.register_query_id(query.id):
-        await query.answer()
-        return
-
-    clicker = query.from_user
-    if clicker is None:
-        await query.answer()
-        return
-
-    parts = query.data.split(":", 3)
-    if len(parts) != 4:
-        await query.answer("Invalid marketplace action.", show_alert=True)
-        return
-
-    _, req_id_str, date_str, action = parts
-    try:
-        requester_id = int(req_id_str)
-    except ValueError:
-        await query.answer("Invalid marketplace action.", show_alert=True)
-        return
-
-    if clicker.id != requester_id:
-        await query.answer(
-            "🔒 Run /market yourself to buy cards with your own Counters!",
-            show_alert=True,
+    bot_username = getattr(context.bot, "username", None)
+    if bot_username:
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🏟 Open Market in Bot DM",
+                        url=f"https://t.me/{bot_username}?start=market",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "🔨 Open Live Auction in Bot DM",
+                        url=f"https://t.me/{bot_username}?start=auction",
+                    )
+                ],
+            ]
+        )
+        await message.reply_text(
+            text + "\n\n<i>Tap below to launch the Web Marketplace &amp; Auction Room in DM!</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
         )
         return
 
-    today_ist = current_ist_date()
-    if date_str != today_ist.isoformat():
-        await query.answer(
-            "⏰ Today's marketplace refreshed at 00:00 AM IST! Run /market to view the new 5 cards.",
-            show_alert=True,
-        )
-        return
-
-    cfg = get_settings(context)
-    dataset_manager = get_dataset_manager(context)
-    market_manager = get_market_manager(context)
-    currency_manager = get_currency_manager(context)
-    collection_manager = get_collection_manager(context)
-
-    try:
-        datasets = await dataset_manager.read_all_formats()
-        market = await market_manager.get_daily_market(
-            datasets, target_date=today_ist, thresholds=cfg.thresholds
-        )
-        purchased = await market_manager.get_user_purchased_slots(
-            clicker.id, today_ist
-        )
-    except (DatasetError, MarketError) as exc:
-        logger.error("Market reload failed on callback: %s", exc)
-        await query.answer("Unable to refresh marketplace right now.", show_alert=True)
-        return
-
-    answer_msg = ""
-    if action != "refresh":
-        if not action.isdigit():
-            await query.answer("Invalid marketplace slot.", show_alert=True)
-            return
-        slot_idx = int(action)
-        slot = next((s for s in market.slots if s.slot_index == slot_idx), None)
-        if slot is None:
-            await query.answer("This marketplace slot is unavailable.", show_alert=True)
-            return
-
-        if slot_idx in purchased:
-            await query.answer("You already bought this card today!", show_alert=True)
-            return
-
-        try:
-            spend = await currency_manager.try_spend(
-                clicker.id, slot.price, username=clicker.username
-            )
-        except CurrencyError as exc:
-            logger.error("Currency deduction failed in /market: %s", exc)
-            await query.answer("Failed processing payment.", show_alert=True)
-            return
-
-        if not spend.success:
-            await query.answer(
-                f"❌ Not enough Counters! Need {format_counters(slot.price)}, "
-                f"you have {format_counters(spend.balance)}.",
-                show_alert=True,
-            )
-            return
-
-        try:
-            recorded = await market_manager.record_purchase(
-                clicker.id, today_ist, slot
-            )
-        except MarketError as exc:
-            logger.error("Failed recording purchase; refunding: %s", exc)
-            await currency_manager.add_cash(
-                clicker.id, slot.price, username=clicker.username
-            )
-            await query.answer("Database error during purchase.", show_alert=True)
-            return
-
-        if not recorded:
-            await currency_manager.add_cash(
-                clicker.id, slot.price, username=clicker.username
-            )
-            await query.answer("You already bought this card today!", show_alert=True)
-            return
-
-        try:
-            await collection_manager.grant_card(
-                clicker.id,
-                slot.player_name,
-                slot.format,
-                username=clicker.username,
-                source="market",
-            )
-        except CollectionError as exc:
-            logger.error("Failed granting market card after payment: %s", exc)
-            await query.answer("Purchased recorded, card grant error.", show_alert=True)
-            return
-
-        purchased.add(slot_idx)
-        fmt_label = FORMAT_LABELS.get(slot.format, slot.format.upper())
-        answer_msg = (
-            f"🎉 Bought {slot.player_name} ({fmt_label}) for {format_counters(slot.price)}!"
-        )
-
-    balance = await currency_manager.get_balance(clicker.id)
-    text = _format_market_text(market, balance=balance, purchased_slots=purchased)
-    markup = _build_market_keyboard(clicker.id, market, purchased_slots=purchased)
-    try:
-        await query.edit_message_text(
-            text, parse_mode=ParseMode.HTML, reply_markup=markup
-        )
-    except BadRequest as exc:
-        if "message is not modified" not in str(exc).casefold():
-            logger.warning("Failed updating market message: %s", exc)
-
-    await query.answer(answer_msg or "Marketplace refreshed!")
+    await message.reply_text(
+        text + "\n\n<i>Open this bot in private DM and send <code>/market</code> to open the Web App!</i>",
+        parse_mode=ParseMode.HTML,
+    )

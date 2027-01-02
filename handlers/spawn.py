@@ -6,6 +6,7 @@ import asyncio
 import html
 import io
 import logging
+import random
 from urllib.parse import urlparse
 
 import httpx
@@ -19,12 +20,18 @@ from handlers import (
     get_admin_manager,
     get_callback_dedup,
     get_collection_manager,
+    get_currency_manager,
     get_dataset_manager,
     get_settings,
     get_spawn_manager,
 )
 from services.admin_manager import AdminStorageError
 from services.collection_manager import CollectionError
+from services.currency_manager import (
+    CurrencyError,
+    format_counters,
+    roll_bonus_counters,
+)
 from services.dataset_manager import DatasetError
 from services.role_detection import analyze_player
 from services.spawn_manager import ActiveSpawn, SpawnMode
@@ -43,6 +50,25 @@ def _is_group_chat(update: Update) -> bool:
 def _user_mention_html(user: User) -> str:
     label = html.escape(user.full_name or user.username or str(user.id))
     return f'<a href="tg://user?id={user.id}">{label}</a>'
+
+
+async def _maybe_award_win_counters(
+    context: ContextTypes.DEFAULT_TYPE,
+    user: User,
+    *,
+    rng: random.Random | None = None,
+) -> int | None:
+    """Occasionally award 20–50 Counters (💮) on winning a drop."""
+    bonus = roll_bonus_counters(probability=0.40, min_amount=20, max_amount=50, rng=rng)
+    if bonus is None:
+        return None
+    currency_manager = get_currency_manager(context)
+    try:
+        await currency_manager.add_cash(user.id, bonus, username=user.username)
+        return bonus
+    except CurrencyError as exc:
+        logger.warning("Failed crediting drop bonus Counters to %s: %s", user.id, exc)
+        return None
 
 
 def _is_valid_http_url(url: str) -> bool:
@@ -278,13 +304,20 @@ async def spawn_option_callback(
         await query.answer("Error saving card. Please try again.", show_alert=True)
         return
 
+    bonus_cash = await _maybe_award_win_counters(context, clicker)
+    bonus_line = (
+        f"\n💰 Bonus: <b>+{format_counters(bonus_cash)}</b> Counters!"
+        if bonus_cash
+        else ""
+    )
+
     fmt_label = FORMAT_LABELS.get(spawn.format, spawn.format.upper())
     winner_mention = _user_mention_html(clicker)
     copies_note = f" (×{grant_res.count})" if grant_res.count > 1 else ""
     claimed_text = (
         f"🎉 <b>Card Claimed!</b>\n"
         f"{winner_mention} got <b>{html.escape(spawn.player_name)}</b> "
-        f"(<b>{fmt_label}</b>){copies_note}!\n"
+        f"(<b>{fmt_label}</b>){copies_note}!{bonus_line}\n"
         f"Use <code>/flex {html.escape(spawn.player_name)}</code> or <code>/mycards</code>."
     )
 
@@ -370,11 +403,18 @@ async def win_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await message.reply_text("❌ Failed to save card to your collection.")
         return
 
+    bonus_cash = await _maybe_award_win_counters(context, user)
+    bonus_line = (
+        f"\n💰 Bonus: <b>+{format_counters(bonus_cash)}</b> Counters!"
+        if bonus_cash
+        else ""
+    )
+
     fmt_label = FORMAT_LABELS.get(spawn.format, spawn.format.upper())
     copies_note = f" (×{grant_res.count})" if grant_res.count > 1 else ""
     await message.reply_text(
         f"🎉 {_user_mention_html(user)} guessed correctly and won "
-        f"<b>{html.escape(spawn.player_name)}</b> (<b>{fmt_label}</b>){copies_note}!\n"
+        f"<b>{html.escape(spawn.player_name)}</b> (<b>{fmt_label}</b>){copies_note}!{bonus_line}\n"
         f"View with <code>/flex {html.escape(spawn.player_name)}</code> or <code>/mycards</code>.",
         parse_mode=ParseMode.HTML,
     )

@@ -259,23 +259,25 @@ async def test_search_outcomes_not_found_single_and_choose_two(tmp_path: Path) -
     await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=usage_msg), ctx)
     assert "Usage:" in usage_msg.reply_text.call_args.args[0]
 
-    # 2. Force NOT_FOUND outcome when searching "wicketkeeper" (0 keepers exist)
+    # 2. Force NOT_FOUND outcome in DM (/search works in DM and sends result to user DM)
+    dm_chat = SimpleNamespace(id=user.id)
     ctx.args = ["wicketkeeper"]
-    start_msg = SimpleNamespace(chat_id=chat.id, message_id=2, reply_text=AsyncMock())
-    await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=start_msg), ctx)
+    start_msg = SimpleNamespace(chat_id=dm_chat.id, message_id=2, reply_text=AsyncMock())
+    await search_command(SimpleNamespace(effective_user=user, effective_chat=dm_chat, effective_message=start_msg), ctx)
     assert "Search Started" in start_msg.reply_text.call_args.args[0]
 
     # While search is pending, starting another /search is blocked cleanly
-    dup_msg = SimpleNamespace(chat_id=chat.id, message_id=3, reply_text=AsyncMock())
-    await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=dup_msg), ctx)
+    dup_msg = SimpleNamespace(chat_id=dm_chat.id, message_id=3, reply_text=AsyncMock())
+    await search_command(SimpleNamespace(effective_user=user, effective_chat=dm_chat, effective_message=dup_msg), ctx)
     assert "already have an active" in dup_msg.reply_text.call_args.args[0]
 
     delivered = await process_due_searches(ctx)
     assert delivered == 1
     ctx.bot.send_message.assert_awaited_once()
+    assert ctx.bot.send_message.call_args.kwargs["chat_id"] == user.id
     assert "no matching card was found" in ctx.bot.send_message.call_args.kwargs["text"].casefold()
 
-    # 3. Single card outcome (force probabilities to 100% single)
+    # 3. Group /search result delivers card name to USER DM (`chat_id=user.id`), not leaking in GC!
     ctx.bot.send_message.reset_mock()
     ctx.bot.send_photo.reset_mock()
     sm_single = SearchManager(
@@ -291,11 +293,13 @@ async def test_search_outcomes_not_found_single_and_choose_two(tmp_path: Path) -
     assert await process_due_searches(ctx, rng=random.Random(42)) == 1
     ctx.bot.send_photo.assert_awaited_once()
     kwargs = ctx.bot.send_photo.call_args.kwargs
+    assert kwargs["chat_id"] == user.id
     assert kwargs.get("has_spoiler") is True
+    assert "Found card:" in kwargs["caption"]
     assert "95" not in kwargs["caption"] and "85" not in kwargs["caption"]
     assert len(await cm.get_user_cards(user.id)) == 1
 
-    # 4. Two-card choice outcome (force probabilities to 100% choose_two)
+    # 4. Two-card choice outcome (delivers spoiler photos + buttons to user DM)
     ctx.bot.send_message.reset_mock()
     ctx.bot.send_photo.reset_mock()
     sm_two = SearchManager(
@@ -314,10 +318,15 @@ async def test_search_outcomes_not_found_single_and_choose_two(tmp_path: Path) -
     assert await process_due_searches(ctx, rng=random.Random(7)) == 1
     assert ctx.bot.send_photo.await_count == 2
     for call in ctx.bot.send_photo.call_args_list:
+        assert call.kwargs["chat_id"] == user.id
         assert call.kwargs.get("has_spoiler") is True
         assert "85" not in call.kwargs["caption"] and "88" not in call.kwargs["caption"]
 
-    choice_markup = ctx.bot.send_message.call_args.kwargs["reply_markup"]
+    # First send_message goes to DM (with inline buttons); second goes to GC as heads-up
+    dm_choice_call = next(
+        c for c in ctx.bot.send_message.call_args_list if c.kwargs.get("chat_id") == user.id
+    )
+    choice_markup = dm_choice_call.kwargs["reply_markup"]
     cb0 = choice_markup.inline_keyboard[0][0].callback_data
     cb1 = choice_markup.inline_keyboard[1][0].callback_data
 
@@ -360,6 +369,9 @@ class _ControlledDuelRng:
     def random(self) -> float:
         return self._sign_roll
 
+    def randint(self, a: int, b: int) -> int:
+        return (a + b) // 2
+
 
 @pytest.mark.asyncio
 async def test_search_duel_three_ball_over_all_twists(tmp_path: Path) -> None:
@@ -380,15 +392,16 @@ async def test_search_duel_three_ball_over_all_twists(tmp_path: Path) -> None:
         duel_probability=1.0,
     )
     ctx.args = ["batter"]
-    start_msg = SimpleNamespace(chat_id=chat.id, message_id=10, reply_text=AsyncMock())
-    await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=start_msg), ctx)
+    dm_start_msg = SimpleNamespace(chat_id=user.id, message_id=10, reply_text=AsyncMock())
+    dm_chat_only = SimpleNamespace(id=user.id)
+    await search_command(SimpleNamespace(effective_user=user, effective_chat=dm_chat_only, effective_message=dm_start_msg), ctx)
     rng_3_0 = _ControlledDuelRng(deliveries=["Yorker", "Yorker", "Yorker"])
     assert await process_due_searches(ctx, rng=rng_3_0) == 1
     ctx.bot.send_photo.assert_awaited_once()
     ctx.bot.send_message.assert_not_called()
     assert ctx.bot.send_photo.call_args.kwargs.get("has_spoiler") is True
 
-    duel_msg = SimpleNamespace(chat_id=chat.id, message_id=77, photo=[1])
+    duel_msg = SimpleNamespace(chat_id=user.id, message_id=77, photo=[1])
     markup = ctx.bot.send_photo.call_args.kwargs["reply_markup"]
     loft_0 = markup.inline_keyboard[0][0].callback_data  # shot 0 = Lofted Drive beats Yorker
 
@@ -430,7 +443,7 @@ async def test_search_duel_three_ball_over_all_twists(tmp_path: Path) -> None:
     for idx, sign_roll, expect_won in ((1, 0.25, True), (2, 0.85, False)):
         ctx.bot.send_photo.reset_mock()
         ctx.args = ["batter"]
-        await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=start_msg), ctx)
+        await search_command(SimpleNamespace(effective_user=user, effective_chat=dm_chat_only, effective_message=dm_start_msg), ctx)
         rng_case = _ControlledDuelRng(
             deliveries=["Yorker", "Yorker", "Bouncer"],  # Lofted Drive wins first 2, loses 3rd
             sign_roll=sign_roll,
@@ -460,7 +473,7 @@ async def test_search_duel_three_ball_over_all_twists(tmp_path: Path) -> None:
     # 3. 1/3 wins (loss) -> player gets nothing
     ctx.bot.send_photo.reset_mock()
     ctx.args = ["batter"]
-    await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=start_msg), ctx)
+    await search_command(SimpleNamespace(effective_user=user, effective_chat=dm_chat_only, effective_message=dm_start_msg), ctx)
     rng_loss = _ControlledDuelRng(deliveries=["Yorker", "Bouncer", "Bouncer"])
     assert await process_due_searches(ctx, rng=rng_loss) == 1
     search_id = ctx.bot.send_photo.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
@@ -486,11 +499,11 @@ def test_bot_commands_and_build_application_registers_new_commands(tmp_path: Pat
     admin_names = {c.command for c in ADMIN_ONLY_BOT_COMMANDS}
     owner_names = {c.command for c in OWNER_ONLY_BOT_COMMANDS}
 
-    assert {"start", "flex", "mycards", "search", "market", "bal", "win", "players"}.issubset(public_names)
+    assert {"start", "flex", "mycards", "search", "market", "bal", "clubhouse", "contracted", "win", "players"}.issubset(public_names)
     # Admin & owner commands MUST stay hidden from public BOT_COMMANDS!
     assert public_names.isdisjoint(admin_names | owner_names)
     assert {"cben", "addplayer", "editplayer", "removeplayer", "inspect", "givecard", "testspawn", "admins"}.issubset(admin_names)
-    assert {"addcash", "promote", "demote"}.issubset(owner_names)
+    assert {"addcash", "addcontract", "promote", "demote"}.issubset(owner_names)
 
     cfg = Settings(
         telegram_bot_token="123456:TESTTOKEN",
@@ -499,9 +512,13 @@ def test_bot_commands_and_build_application_registers_new_commands(tmp_path: Pat
         user_cards_file=tmp_path / "user_cards.json",
         user_balances_file=tmp_path / "user_balances.json",
         market_file=tmp_path / "daily_market.json",
+        auctions_file=tmp_path / "auctions.json",
+        user_clubhouse_file=tmp_path / "user_clubhouse.json",
         datasets_dir=tmp_path,
     )
     app = build_application(cfg, serverless=True)
     assert "search_manager" in app.bot_data
     assert "currency_manager" in app.bot_data
     assert "market_manager" in app.bot_data
+    assert "auction_manager" in app.bot_data
+    assert "clubhouse_manager" in app.bot_data

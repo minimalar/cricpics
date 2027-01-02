@@ -132,6 +132,78 @@ CREATE TABLE IF NOT EXISTS market_purchases (
     purchased_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (user_id, market_date, slot_index)
 );
+
+CREATE TABLE IF NOT EXISTS user_market_overrides (
+    user_id BIGINT NOT NULL,
+    market_date DATE NOT NULL,
+    items JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, market_date)
+);
+
+CREATE TABLE IF NOT EXISTS auction_contracts (
+    contract_id VARCHAR(32) PRIMARY KEY,
+    week_key DATE NOT NULL,
+    slot_number INTEGER NOT NULL,
+    title VARCHAR(160) NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    preset_cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+    base_price BIGINT NOT NULL DEFAULT 1000,
+    max_bid BIGINT NOT NULL DEFAULT 10000,
+    current_bid BIGINT NOT NULL DEFAULT 0,
+    highest_bidder_id BIGINT,
+    highest_bidder_name VARCHAR(120),
+    bid_count INTEGER NOT NULL DEFAULT 0,
+    status VARCHAR(24) NOT NULL DEFAULT 'active',
+    starts_at TIMESTAMPTZ NOT NULL,
+    ends_at TIMESTAMPTZ NOT NULL,
+    created_by BIGINT,
+    is_auto BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (week_key, slot_number)
+);
+CREATE INDEX IF NOT EXISTS idx_auction_contracts_week
+    ON auction_contracts (week_key, status, slot_number);
+
+CREATE TABLE IF NOT EXISTS auction_bids (
+    id BIGSERIAL PRIMARY KEY,
+    contract_id VARCHAR(32) NOT NULL,
+    week_key DATE NOT NULL,
+    bidder_id BIGINT NOT NULL,
+    bidder_name VARCHAR(120),
+    amount BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_auction_bids_user_week
+    ON auction_bids (bidder_id, week_key, contract_id);
+
+CREATE TABLE IF NOT EXISTS user_contracts (
+    user_contract_id VARCHAR(32) PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    username VARCHAR(120),
+    contract_id VARCHAR(32),
+    title VARCHAR(160) NOT NULL,
+    preset_cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+    unpacked BOOLEAN NOT NULL DEFAULT FALSE,
+    unpacked_cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+    won_bid BIGINT NOT NULL DEFAULT 0,
+    source VARCHAR(32) NOT NULL DEFAULT 'auction',
+    acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    unpacked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_user_contracts_user
+    ON user_contracts (user_id, unpacked, acquired_at);
+
+CREATE TABLE IF NOT EXISTS user_clubhouse (
+    user_id BIGINT NOT NULL,
+    sport VARCHAR(32) NOT NULL DEFAULT 'cricket',
+    starting_xi JSONB NOT NULL DEFAULT '[]'::jsonb,
+    impact_player JSONB,
+    substitutes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, sport)
+);
 """
 
 

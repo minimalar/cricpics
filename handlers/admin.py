@@ -28,9 +28,11 @@ PUBLIC_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("start", "Welcome message and bot guide"),
     BotCommand("flex", "View a flex card you own"),
     BotCommand("mycards", "View all cards in your collection"),
-    BotCommand("search", "Search 1 hour for a card by role"),
-    BotCommand("market", "Daily Sport Marketplace (5 cards/day)"),
+    BotCommand("search", "Search 1 hour for a card by role (DM result)"),
+    BotCommand("market", "Open Web Sport Marketplace & Auction Room"),
     BotCommand("bal", "Check your Counters (💮) balance"),
+    BotCommand("clubhouse", "Set Cricket XI, Impact Player & Substitutes"),
+    BotCommand("contracted", "Unpack auction contracts into 4 cards"),
     BotCommand("win", "Claim an active group card drop"),
     BotCommand("players", "Browse registered players and formats"),
 )
@@ -48,6 +50,7 @@ ADMIN_ONLY_BOT_COMMANDS: tuple[BotCommand, ...] = (
 
 OWNER_ONLY_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("addcash", "Add Counters (💮) cash to a user (owner only)"),
+    BotCommand("addcontract", "Add weekly auction contract pack (owner only)"),
     BotCommand("promote", "Promote a user to admin (owner only)"),
     BotCommand("demote", "Demote a promoted admin (owner only)"),
 )
