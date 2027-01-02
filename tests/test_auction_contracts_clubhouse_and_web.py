@@ -329,6 +329,7 @@ async def test_webapp_market_reroll_auction_and_clubhouse_endpoints(
 
     script_match = re.search(r"<script>(.*)</script>", api_mod._WEBAPP_HTML, re.S)
     assert script_match is not None
+    assert "btn-xi" in api_mod._WEBAPP_HTML and "btn-impact" in api_mod._WEBAPP_HTML and "btn-sub" in api_mod._WEBAPP_HTML
     if shutil.which("node"):
         js_file = tmp_path / "webapp_syntax.js"
         js_file.write_text(script_match.group(1), encoding="utf-8")

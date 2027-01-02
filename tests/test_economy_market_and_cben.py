@@ -14,11 +14,9 @@ from telegram.error import BadRequest
 from config import Settings
 from handlers import CallbackDeduplicator
 from handlers.admin import (
-    ADMIN_ONLY_BOT_COMMANDS,
-    OWNER_ONLY_BOT_COMMANDS,
     PUBLIC_BOT_COMMANDS,
     cben_command,
-    demote_command,
+    sync_all_command_menus,
 )
 from handlers.economy import (
     addcash_command,
@@ -254,33 +252,27 @@ async def test_cben_admin_panel_and_scoped_command_visibility(tmp_path: Path) ->
     await cben_command(SimpleNamespace(effective_user=regular, effective_message=deny_msg), ctx)
     assert "Unauthorized" in deny_msg.reply_text.call_args.args[0]
 
-    # Promoted admin sees admin & bot commands in /cben (not owner-only /addcash) and gets scoped menu
+    # Promoted admin sees admin & bot commands inside /cben (not owner-only /addcash or /givecard),
+    # and NO admin commands are injected into their Telegram DM `/` autocomplete menu!
     adm_msg = SimpleNamespace(reply_text=AsyncMock())
     await cben_command(SimpleNamespace(effective_user=promoted, effective_message=adm_msg), ctx)
     adm_text = adm_msg.reply_text.call_args.args[0]
-    assert "/addplayer" in adm_text and "/search" in adm_text and "/market" in adm_text
-    assert "/addcash" not in adm_text
-    cmds_arg = ctx.bot.set_my_commands.call_args.args[0]
-    assert [c.command for c in cmds_arg] == [
-        *(c.command for c in PUBLIC_BOT_COMMANDS),
-        *(c.command for c in ADMIN_ONLY_BOT_COMMANDS),
-    ]
+    assert "/addplayer" in adm_text and "/players" in adm_text and "/search" in adm_text
+    assert "/addcash" not in adm_text and "/givecard" not in adm_text
+    ctx.bot.set_my_commands.assert_not_called()
+    ctx.bot.delete_my_commands.assert_awaited_once()
 
-    # Owner sees owner-only commands (/addcash, /promote, /demote) too!
-    ctx.bot.set_my_commands.reset_mock()
+    # Owner sees owner-only commands (/addcash, /givecard, /addcontract, /promote, /demote) inside /cben
+    # while DM `/` menu override stays wiped cleanly
+    ctx.bot.delete_my_commands.reset_mock()
     own_msg = SimpleNamespace(reply_text=AsyncMock())
     await cben_command(SimpleNamespace(effective_user=owner, effective_message=own_msg), ctx)
     own_text = own_msg.reply_text.call_args.args[0]
-    assert "/addcash" in own_text and "/promote" in own_text
-    owner_cmds = ctx.bot.set_my_commands.call_args.args[0]
-    assert [c.command for c in owner_cmds] == [
-        *(c.command for c in PUBLIC_BOT_COMMANDS),
-        *(c.command for c in ADMIN_ONLY_BOT_COMMANDS),
-        *(c.command for c in OWNER_ONLY_BOT_COMMANDS),
-    ]
-
-    # Demoting admin deletes their scoped admin commands from Telegram `/` autocomplete
-    ctx.args = [str(promoted.id)]
-    demote_msg = SimpleNamespace(reply_to_message=None, entities=[], reply_text=AsyncMock())
-    await demote_command(SimpleNamespace(effective_user=owner, effective_message=demote_msg), ctx)
+    assert "/addcash" in own_text and "/givecard" in own_text and "/addcontract" in own_text
+    ctx.bot.set_my_commands.assert_not_called()
     ctx.bot.delete_my_commands.assert_awaited_once()
+
+    # Global command sync sets ONLY PUBLIC_BOT_COMMANDS and clears stale DM/group/chat overrides
+    await sync_all_command_menus(ctx.bot, am)
+    global_cmds = ctx.bot.set_my_commands.call_args.args[0]
+    assert [c.command for c in global_cmds] == [c.command for c in PUBLIC_BOT_COMMANDS]

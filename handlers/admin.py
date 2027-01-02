@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from telegram import (
     Bot,
     BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
     BotCommandScopeChat,
     BotCommandScopeDefault,
     MessageEntity,
@@ -59,30 +61,27 @@ OWNER_ONLY_BOT_COMMANDS: tuple[BotCommand, ...] = (
 async def sync_single_user_command_menu(
     bot: Bot, admin_manager: AdminManager, user_id: int
 ) -> None:
-    """Set scoped `/` command autocomplete visibility for an admin/owner or revert normal users."""
-    set_cmds = getattr(bot, "set_my_commands", None)
+    """Ensure no admin/owner override leaks into `/` autocomplete in DM for `user_id`."""
     del_cmds = getattr(bot, "delete_my_commands", None)
-    try:
-        if admin_manager.is_owner(user_id):
-            if callable(set_cmds):
-                cmds = [*PUBLIC_BOT_COMMANDS, *ADMIN_ONLY_BOT_COMMANDS, *OWNER_ONLY_BOT_COMMANDS]
-                await set_cmds(cmds, scope=BotCommandScopeChat(chat_id=user_id))
-        elif await admin_manager.is_admin(user_id):
-            if callable(set_cmds):
-                cmds = [*PUBLIC_BOT_COMMANDS, *ADMIN_ONLY_BOT_COMMANDS]
-                await set_cmds(cmds, scope=BotCommandScopeChat(chat_id=user_id))
-        else:
-            if callable(del_cmds):
-                await del_cmds(scope=BotCommandScopeChat(chat_id=user_id))
-    except TelegramError:
-        pass
+    if callable(del_cmds):
+        try:
+            await del_cmds(scope=BotCommandScopeChat(chat_id=user_id))
+        except TelegramError:
+            pass
 
 
 async def sync_all_command_menus(bot: Bot, admin_manager: AdminManager) -> None:
-    """Publish public `/` menu globally and scoped admin menus strictly for admins/owner."""
+    """Publish public `/` commands globally and wipe any stale admin `/` DM menus."""
     await bot.set_my_commands(
         list(PUBLIC_BOT_COMMANDS), scope=BotCommandScopeDefault()
     )
+    del_cmds = getattr(bot, "delete_my_commands", None)
+    if callable(del_cmds):
+        for scope in (BotCommandScopeAllPrivateChats(), BotCommandScopeAllGroupChats()):
+            try:
+                await del_cmds(scope=scope)
+            except TelegramError:
+                pass
     if admin_manager.owner_id is not None:
         await sync_single_user_command_menu(bot, admin_manager, admin_manager.owner_id)
     for entry in await admin_manager.list_admins():

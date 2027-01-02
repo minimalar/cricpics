@@ -326,6 +326,24 @@ _WEBAPP_HTML = """<!doctype html>
     .btn-gold { background: linear-gradient(135deg, #f59e0b, #fbbf24); color: #1f1302; }
     .btn-ghost { background: rgba(255, 255, 255, 0.06); border-color: var(--border-subtle); color: #e2e8f0; }
     .btn-danger { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    .btn-xi {
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.24), rgba(5, 150, 105, 0.3));
+      border-color: rgba(16, 185, 129, 0.55); color: #6ee7b7;
+    }
+    .btn-xi.is-set { background: linear-gradient(135deg, #10b981, #059669); color: #041910; border-color: #34d399; }
+    .btn-impact {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.24), rgba(217, 119, 6, 0.3));
+      border-color: rgba(245, 158, 11, 0.58); color: #fcd34d;
+    }
+    .btn-impact.is-set { background: linear-gradient(135deg, #f59e0b, #fbbf24); color: #1f1302; border-color: #fde68a; }
+    .btn-sub {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(99, 102, 241, 0.28));
+      border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc;
+    }
+    .btn-sub.is-set { background: linear-gradient(135deg, #38bdf8, #818cf8); color: #06101d; border-color: #bae6fd; }
+    .panel-xi { border-left: 3px solid #10b981; }
+    .panel-impact { border-left: 3px solid #f59e0b; }
+    .panel-sub { border-left: 3px solid #38bdf8; }
     .btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .toast {
       position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
@@ -796,8 +814,8 @@ _WEBAPP_HTML = """<!doctype html>
         banner.appendChild(clrBtn);
         root.appendChild(banner);
 
-        const addSectionBox = (heading, items) => {
-          const box = document.createElement("div"); box.className = "panel-box";
+        const addSectionBox = (heading, items, clsName) => {
+          const box = document.createElement("div"); box.className = `panel-box ${clsName}`;
           box.innerHTML = `<b>${heading}</b>`;
           const list = document.createElement("div"); list.className = "squad-list";
           if (!items.length) list.innerHTML = `<div class="sub">None assigned yet.</div>`;
@@ -813,19 +831,32 @@ _WEBAPP_HTML = """<!doctype html>
           }
           box.appendChild(list); root.appendChild(box);
         };
-        addSectionBox(`Starting XI (${squad.starting_xi.length}/11)`, squad.starting_xi);
-        addSectionBox(`⚡ Impact Player (${squad.impact_player ? 1 : 0}/1)`, squad.impact_player ? [squad.impact_player] : []);
-        addSectionBox(`🪑 Substitutes (${squad.substitutes.length}/3)`, squad.substitutes);
+        addSectionBox(`Starting XI (${squad.starting_xi.length}/11)`, squad.starting_xi, "panel-xi");
+        addSectionBox(`⚡ Impact Player (${squad.impact_player ? 1 : 0}/1)`, squad.impact_player ? [squad.impact_player] : [], "panel-impact");
+        addSectionBox(`🪑 Substitutes (${squad.substitutes.length}/3)`, squad.substitutes, "panel-sub");
+
+        const keyOf = (item) => `${String(item.name || "").trim().toLowerCase()}|${String(item.format || "").toLowerCase()}`;
+        const xiSet = new Set((squad.starting_xi || []).map(keyOf));
+        const subSet = new Set((squad.substitutes || []).map(keyOf));
+        const impKey = squad.impact_player ? keyOf(squad.impact_player) : "";
 
         const poolBox = document.createElement("div"); poolBox.className = "panel-box";
         poolBox.innerHTML = `<b>Assign Owned Cards to Cricket Squad</b>`;
         if (!cards.length) poolBox.innerHTML += `<div class="sub">Collect cards first to assign your Clubhouse squad!</div>`;
         for (const c of cards) {
           const row = document.createElement("div"); row.className = "squad-row";
+          const cKey = keyOf(c);
           const lbl = document.createElement("span"); lbl.textContent = `${c.name} (${c.format_label}) — ${c.role}`;
-          const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "5px";
-          for (const [st, lblTxt] of [["xi", "+ XI"], ["impact", "+ Impact"], ["sub", "+ Sub"]]) {
-            const b = document.createElement("button"); b.className = "btn btn-ghost"; b.textContent = lblTxt;
+          const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "5px"; btns.style.flexWrap = "wrap";
+          const slotDefs = [
+            ["xi", xiSet.has(cKey) ? "✓ XI" : "+ XI", "btn-xi", xiSet.has(cKey)],
+            ["impact", impKey === cKey ? "✓ Imp" : "+ Imp", "btn-impact", impKey === cKey],
+            ["sub", subSet.has(cKey) ? "✓ Sub" : "+ Sub", "btn-sub", subSet.has(cKey)],
+          ];
+          for (const [st, lblTxt, btnCls, isSet] of slotDefs) {
+            const b = document.createElement("button");
+            b.className = `btn ${btnCls}${isSet ? " is-set" : ""}`;
+            b.textContent = lblTxt;
             b.onclick = async () => {
               try {
                 await apiPost("/api/webapp/clubhouse/assign", { slot_type: st, player_name: c.name, format: c.format });
