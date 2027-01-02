@@ -9,7 +9,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType, ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
 from handlers import (
@@ -21,15 +21,23 @@ from handlers import (
     get_settings,
 )
 from handlers.admin import _resolve_target_user
+from handlers.lineup_dm import (
+    build_dm_lineup_keyboard,
+    format_dm_lineup_text,
+    handle_dm_lineup_action,
+)
 from services.cricket_engine import (
     STYLE_LABELS,
+    TeamSpec,
     build_team_spec_from_squad,
     get_player_suitable_styles,
+    pick_random_match_ground,
 )
-from services.pvp_draft_manager import PvPDraftError, PvPMatch
+from services.pvp_draft_manager import PvPDraftError, PvPMatch, _team_spec_from_json
 
 logger = logging.getLogger(__name__)
 
+_PVP_PREP_TIMEOUT_SECONDS = 60
 _SHORT_TO_LENGTH = {"y": "yorker", "g": "good", "s": "short"}
 _LENGTH_SHORT_LABELS = {"y": "🎯 Yorker", "g": "📏 Good", "s": "⬆️ Short"}
 
@@ -97,6 +105,20 @@ def render_pvp_message(match: PvPMatch) -> tuple[str, InlineKeyboardMarkup | Non
     if p1_chem or p2_chem:
         lines.append(
             f"🔗 Perks: {len(p1_chem)} active vs {len(p2_chem)} active"
+        )
+
+    if match.phase == "LINEUP_PREP":
+        done_ids = set(match.prep_confirmed)
+        p1_tick = "✅" if match.p1_id in done_ids else "⏳"
+        p2_tick = "✅" if match.p2_id in done_ids else "⏳"
+        lines.extend(
+            [
+                "",
+                "📋 <b>Lineup Order Setup in Bot DM!</b>",
+                f"{p1_tick} <b>{html.escape(p1_team['team_name'])}</b> ({html.escape(match.p1_username)})",
+                f"{p2_tick} <b>{html.escape(p2_team['team_name'])}</b> ({html.escape(match.p2_username)})",
+                "<i>Adjust Batting Order / Squad in Bot DM &amp; tap Ready (auto-starts in 60s).</i>",
+            ]
         )
 
     if match.innings == 2 or match.inn1_summary:
@@ -274,6 +296,94 @@ async def vs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await pvp_mgr.save_match(match)
 
 
+async def _pvp_prep_timeout_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Auto-lock updated Clubhouse squads & start TOSS_CALL after 60s of PvP DM prep."""
+    job = context.job
+    if job is None or not isinstance(job.data, dict):
+        return
+    match_id = str(job.data.get("match_id", ""))
+    if not match_id:
+        return
+    pvp_mgr = get_pvp_manager(context)
+    current = await pvp_mgr.get_match(match_id)
+    if current is None or current.phase != "LINEUP_PREP":
+        return
+
+    t1, _ = await _validate_pvp_team(
+        context, user_id=current.p1_id, username=current.p1_username
+    )
+    t2, _ = await _validate_pvp_team(
+        context, user_id=current.p2_id, username=current.p2_username
+    )
+    ground = (
+        pick_random_match_ground(t1, t2)
+        if isinstance(t1, TeamSpec) and isinstance(t2, TeamSpec)
+        else None
+    )
+    updated = await pvp_mgr.finalize_prep_timeout(
+        match_id, team_p1=t1, team_p2=t2, match_ground=ground
+    )
+    if updated is None or not updated.message_id:
+        return
+    text, markup = render_pvp_message(updated)
+    try:
+        await context.bot.edit_message_text(
+            chat_id=updated.chat_id,
+            message_id=updated.message_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
+    except TelegramError:
+        pass
+
+
+async def _send_pvp_prep_dms(
+    context: ContextTypes.DEFAULT_TYPE, match: PvPMatch
+) -> PvPMatch:
+    """Send Bot DM lineup-order editors to both PvP managers on challenge accept."""
+    pvp_mgr = get_pvp_manager(context)
+    cm = get_clubhouse_manager(context)
+
+    players = [
+        (match.p1_id, match.p1_username, str(match.team_p1.get("team_name", "Your XI")), match.p2_username),
+        (match.p2_id, match.p2_username, str(match.team_p2.get("team_name", "Your XI")), match.p1_username),
+    ]
+    current_match = match
+    for uid, uname, team_name, opp_name in players:
+        squad = await cm.get_squad(uid)
+        errs = ["Need at least 3 players in Starting XI."] if len(squad.starting_xi) < 3 else []
+        dm_text = format_dm_lineup_text(
+            squad,
+            title=f"⚔️ 1v1 Super Over Prep — {team_name}",
+            subtitle=f"Opponent: {opp_name} | Set Batting Order, swap XI, Impact, or Subs!",
+            errors=errs,
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=uid,
+                text=dm_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_dm_lineup_keyboard(
+                    "pord", match.match_id, confirm_label="✅ Ready for Clash"
+                ),
+            )
+        except (Forbidden, BadRequest, TelegramError) as exc:
+            logger.info("Could not DM PvP player %s (%s); auto-confirming current XI", uid, exc)
+            current_match, _ = await pvp_mgr.confirm_prep(
+                match.match_id, uid, dm_blocked=True
+            )
+
+    if current_match.phase == "LINEUP_PREP" and getattr(context, "job_queue", None) is not None:
+        context.job_queue.run_once(
+            _pvp_prep_timeout_job,
+            when=_PVP_PREP_TIMEOUT_SECONDS,
+            data={"match_id": current_match.match_id},
+            name=f"pvp_prep_{current_match.match_id}",
+        )
+    return current_match
+
+
 async def pvp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Drive `pvp:<match_id>:...` single-message turn-based PvP callbacks."""
     query = update.callback_query
@@ -301,6 +411,7 @@ async def pvp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     try:
         if action == "acc":
             match = await pvp_mgr.accept_challenge(match_id, clicker.id)
+            match = await _send_pvp_prep_dms(context, match)
         elif action == "dec":
             match = await pvp_mgr.decline_challenge(match_id, clicker.id)
         elif action == "toss" and len(parts) == 4:
@@ -338,5 +449,129 @@ async def pvp_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         pass
     if action == "bat":
         await query.answer("🤫 Shot locked secretly!", show_alert=False)
+    elif action == "acc":
+        await query.answer(
+            "📩 Check Bot DM to set your lineup!"
+            if match.phase == "LINEUP_PREP"
+            else "🪙 Coin Toss live!",
+            show_alert=False,
+        )
     else:
         await query.answer()
+
+
+async def pord_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle DM `pord:<match_id>:...` 1v1 PvP batting-order & squad prep actions."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+
+    dedup = get_callback_dedup(context)
+    if not await dedup.register_query_id(query.id):
+        await query.answer()
+        return
+
+    clicker = query.from_user
+    if clicker is None:
+        await query.answer()
+        return
+
+    parts = query.data.split(":")
+    if len(parts) < 3:
+        await query.answer("Invalid lineup action.", show_alert=True)
+        return
+
+    match_id = parts[1]
+    pvp_mgr = get_pvp_manager(context)
+    cm = get_clubhouse_manager(context)
+
+    match = await pvp_mgr.get_match(match_id)
+    if match is None or match.phase != "LINEUP_PREP":
+        await query.answer("Lineup setup for this clash is already closed.", show_alert=True)
+        return
+    if clicker.id not in {match.p1_id, match.p2_id}:
+        await query.answer("You are not participating in this clash.", show_alert=True)
+        return
+    if clicker.id in set(match.prep_confirmed):
+        await query.answer("You have already locked your lineup!", show_alert=True)
+        return
+
+    is_p1 = clicker.id == match.p1_id
+    my_username = match.p1_username if is_p1 else match.p2_username
+    opp_username = match.p2_username if is_p1 else match.p1_username
+    my_team_name = str((match.team_p1 if is_p1 else match.team_p2).get("team_name", "Your XI"))
+
+    async def _validate(uid: int) -> tuple[Any, list[str]]:
+        squad = await cm.get_squad(uid)
+        errs = ["Need at least 3 players in Starting XI."] if len(squad.starting_xi) < 3 else []
+        return squad, errs
+
+    async def _confirm() -> None:
+        updated_spec, err = await _validate_pvp_team(
+            context, user_id=clicker.id, username=my_username
+        )
+        if err or updated_spec is None:
+            await query.answer((err or "Need at least 3 XI players.")[:180], show_alert=True)
+            return
+
+        # Re-roll ground cleanly if this confirmation finishes LINEUP_PREP
+        latest = await pvp_mgr.get_match(match_id)
+        if latest is None or latest.phase != "LINEUP_PREP":
+            await query.answer("Lineup setup already closed.", show_alert=True)
+            return
+        other_id = latest.p2_id if is_p1 else latest.p1_id
+        both_done = other_id in set(latest.prep_confirmed)
+        new_ground: str | None = None
+        if both_done:
+            other_spec = _team_spec_from_json(latest.team_p2 if is_p1 else latest.team_p1)
+            new_ground = pick_random_match_ground(updated_spec, other_spec)
+
+        saved_match, all_ready = await pvp_mgr.confirm_prep(
+            match_id,
+            clicker.id,
+            updated_team=updated_spec,
+            match_ground=new_ground,
+        )
+        try:
+            await query.edit_message_text(
+                f"✅ <b>Lineup Locked for {html.escape(updated_spec.team_name)}!</b>\n"
+                + (
+                    "🪙 Both squads ready — Heads/Tails Toss is live in the group chat!"
+                    if all_ready
+                    else f"⏳ Waiting for {html.escape(opp_username)} to confirm in DM..."
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        except BadRequest:
+            pass
+
+        if saved_match.message_id:
+            text, markup = render_pvp_message(saved_match)
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=saved_match.chat_id,
+                    message_id=saved_match.message_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            except TelegramError:
+                pass
+
+        await query.answer(
+            "Both lineups locked — Toss live!" if all_ready else "Lineup locked!"
+        )
+
+    await handle_dm_lineup_action(
+        query=query,
+        context=context,
+        clicker_id=clicker.id,
+        prefix="pord",
+        scope_id=match_id,
+        parts=parts,
+        title=f"⚔️ 1v1 Super Over Prep — {my_team_name}",
+        subtitle=f"Opponent: {opp_username} | Set Batting Order, swap XI, Impact, or Subs!",
+        confirm_label="✅ Ready for Clash",
+        validate_fn=_validate,
+        on_confirm=_confirm,
+    )

@@ -5,15 +5,14 @@ from __future__ import annotations
 import copy
 import html
 import logging
-import uuid
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType, ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
-from config import FORMAT_LABELS
+from config import FORMAT_LABELS, settings
 from handlers import (
     get_callback_dedup,
     get_clubhouse_manager,
@@ -24,10 +23,46 @@ from handlers import (
 )
 from handlers.pvp import render_pvp_message, resolve_opponent_user
 from services.cricket_engine import draft_slots_to_team_spec
-from services.pvp_draft_manager import DRAFT_SLOT_ORDER, DraftSession, PvPDraftError
+from services.pvp_draft_manager import (
+    DRAFT_SLOT_ORDER,
+    DraftDuelChallenge,
+    DraftSession,
+    PvPDraftError,
+)
 from utils.validators import canonical_name_key
 
 logger = logging.getLogger(__name__)
+
+
+def _count_unique_players(owned_cards: list[dict[str, Any]]) -> int:
+    return len(
+        {
+            canonical_name_key(str(c.get("name", "")))
+            for c in owned_cards
+            if str(c.get("name", "")).strip() and str(c.get("format", "")).strip()
+        }
+    )
+
+
+def _render_duel_challenge_text(challenge: DraftDuelChallenge) -> str:
+    return (
+        "⚔️ <b>1v1 BLIND DRAFT DUEL CHALLENGE</b>\n\n"
+        f"<b>{html.escape(challenge.p1_username)}</b> challenges "
+        f"<b>{html.escape(challenge.p2_username)}</b> to a 60s Blind Draft Super Over!\n"
+        "<i>Only if accepted, secret 11-slot Draft Boards (7 Batting + 2 Pace + 2 Spin) "
+        "are sent directly to both players' Bot DMs.</i>"
+    )
+
+
+def _duel_challenge_keyboard(challenge_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Accept Duel", callback_data=f"ddch:{challenge_id}:acc"),
+                InlineKeyboardButton("❌ Decline", callback_data=f"ddch:{challenge_id}:dec"),
+            ]
+        ]
+    )
 
 _SLOT_DISPLAY_LABELS: dict[str, str] = {
     "PACE1": "⚡ Pace 1",
@@ -92,7 +127,7 @@ def _draft_slot_keyboard(draft: DraftSession) -> InlineKeyboardMarkup | None:
 
 
 async def _duel_timeout_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """After 60 seconds in `/draftduel`, auto-fill incomplete drafts and launch the PvP match."""
+    """After 60 seconds in `/draftduel`, auto-fill incomplete DM drafts and launch PvP."""
     job = context.job
     if job is None or not isinstance(job.data, dict):
         return
@@ -106,7 +141,18 @@ async def _duel_timeout_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     for d in pair:
         if d.status == "drafting":
-            await dm_mgr.autofill_remaining(d.draft_id)
+            filled = await dm_mgr.autofill_remaining(d.draft_id)
+            if filled.message_id:
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=filled.owner_id,
+                        message_id=filled.message_id,
+                        text=_format_draft_board(filled)
+                        + "\n\n⏱ <b>60s Complete — Draft Auto-Locked! Launching battle in group chat...</b>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except TelegramError:
+                    pass
     await _maybe_launch_duel_pvp(context, duel_id=duel_id, chat_id=chat_id)
 
 
@@ -116,7 +162,7 @@ async def _maybe_launch_duel_pvp(
     duel_id: str,
     chat_id: int,
 ) -> bool:
-    """Start 1v1 PvP Super Over immediately once both `/draftduel` boards reach 11/11."""
+    """Start 1v1 PvP Super Over in group chat once both DM `/draftduel` boards reach 11/11."""
     draft_mgr = get_draft_manager(context)
     pair = await draft_mgr.find_duel_pair(duel_id)
     if len(pair) != 2 or any(d.status == "drafting" for d in pair):
@@ -160,6 +206,35 @@ async def _maybe_launch_duel_pvp(
     await draft_mgr.save_draft(d1)
     await draft_mgr.save_draft(d2)
 
+    for done_draft in (d1, d2):
+        if done_draft.message_id:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=done_draft.owner_id,
+                    message_id=done_draft.message_id,
+                    text=_format_draft_board(done_draft)
+                    + "\n\n🚀 <b>Both Drafts Complete! Battle launched in the group chat!</b>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError:
+                pass
+
+    challenge = await draft_mgr.get_duel_challenge(duel_id)
+    if challenge and challenge.message_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=challenge.message_id,
+                text=(
+                    f"✅ <b>BLIND DRAFT COMPLETE!</b> — "
+                    f"<b>{html.escape(d1.owner_username)}</b> vs <b>{html.escape(d2.owner_username)}</b>\n"
+                    "⚔️ Super Over Clash launched below 👇"
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramError:
+            pass
+
     pvp_mgr = get_pvp_manager(context)
     match = await pvp_mgr.create_challenge(
         chat_id=chat_id,
@@ -187,7 +262,7 @@ async def _maybe_launch_duel_pvp(
 
 
 async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Start a parallel 60-second `/draftduel @opponent` Blind Draft 1v1 clash."""
+    """Send a `/draftduel @opponent` Accept/Decline challenge before DM drafting."""
     message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
@@ -212,19 +287,108 @@ async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     dm = get_draft_manager(context)
     p1_cards = await col.get_user_cards(user.id)
     p2_cards = await col.get_user_cards(opp_id)
-    p1_label = f"@{user.username}" if user.username else user.full_name
-    duel_id = uuid.uuid4().hex[:10]
+    min_req = settings.min_draft_cards
+    u1_cnt = _count_unique_players(p1_cards)
+    u2_cnt = _count_unique_players(p2_cards)
+    if u1_cnt < min_req:
+        await message.reply_text(
+            f"❌ You need at least {min_req} unique players to enter Draft Duel (you currently own {u1_cnt})."
+        )
+        return
+    if u2_cnt < min_req:
+        await message.reply_text(
+            f"❌ {html.escape(opp_label)} needs at least {min_req} unique players to enter Draft Duel (currently owns {u2_cnt}).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
 
+    p1_label = f"@{user.username}" if user.username else user.full_name
+    challenge = await dm.create_duel_challenge(
+        chat_id=chat.id,
+        p1_id=user.id,
+        p2_id=opp_id,
+        p1_username=p1_label,
+        p2_username=opp_label,
+    )
+    sent = await message.reply_text(
+        _render_duel_challenge_text(challenge),
+        parse_mode=ParseMode.HTML,
+        reply_markup=_duel_challenge_keyboard(challenge.challenge_id),
+    )
+    sent_id = getattr(sent, "message_id", None)
+    challenge.message_id = int(sent_id) if isinstance(sent_id, int) else None
+    await dm.save_duel_challenge(challenge)
+
+
+async def draftduel_challenge_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle `ddch:<challenge_id>:<acc|dec>`; only send DM boards if opponent accepts."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+
+    dedup = get_callback_dedup(context)
+    if not await dedup.register_query_id(query.id):
+        await query.answer()
+        return
+
+    clicker = query.from_user
+    if clicker is None:
+        await query.answer()
+        return
+
+    parts = query.data.split(":")
+    if len(parts) != 3 or parts[2] not in {"acc", "dec"}:
+        await query.answer("Invalid challenge button.", show_alert=True)
+        return
+
+    challenge_id, action = parts[1], parts[2]
+    dm = get_draft_manager(context)
+    challenge = await dm.get_duel_challenge(challenge_id)
+    if challenge is None or challenge.status != "pending":
+        await query.answer("This Draft Duel challenge is no longer active.", show_alert=True)
+        return
+
+    if action == "dec":
+        if clicker.id not in {challenge.p1_id, challenge.p2_id}:
+            await query.answer("Only the duel participants can decline or cancel.", show_alert=True)
+            return
+        challenge.status = "declined"
+        await dm.save_duel_challenge(challenge)
+        who = (
+            challenge.p2_username
+            if clicker.id == challenge.p2_id
+            else challenge.p1_username
+        )
+        try:
+            await query.edit_message_text(
+                f"❌ <b>Blind Draft Duel Declined</b> ({html.escape(who)}).",
+                parse_mode=ParseMode.HTML,
+            )
+        except BadRequest:
+            pass
+        await query.answer("Challenge declined.")
+        return
+
+    # action == "acc": strictly only the challenged opponent can accept!
+    if clicker.id != challenge.p2_id:
+        await query.answer("Only the challenged opponent can accept this duel!", show_alert=True)
+        return
+
+    col = get_collection_manager(context)
+    p1_cards = await col.get_user_cards(challenge.p1_id)
+    p2_cards = await col.get_user_cards(challenge.p2_id)
     try:
         d1 = await dm.start_draft(
-            owner_id=user.id,
-            owner_username=p1_label,
-            chat_id=chat.id,
+            owner_id=challenge.p1_id,
+            owner_username=challenge.p1_username,
+            chat_id=challenge.chat_id,
             owned_cards=p1_cards,
             mode="duel",
-            duel_id=duel_id,
-            opponent_id=opp_id,
-            opponent_username=opp_label,
+            duel_id=challenge.challenge_id,
+            opponent_id=challenge.p2_id,
+            opponent_username=challenge.p2_username,
         )
         initial_excl = (
             {canonical_name_key(d1.current_card["name"])}
@@ -232,42 +396,117 @@ async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             else set()
         )
         d2 = await dm.start_draft(
-            owner_id=opp_id,
-            owner_username=opp_label,
-            chat_id=chat.id,
+            owner_id=challenge.p2_id,
+            owner_username=challenge.p2_username,
+            chat_id=challenge.chat_id,
             owned_cards=p2_cards,
             mode="duel",
-            duel_id=duel_id,
-            opponent_id=user.id,
-            opponent_username=p1_label,
+            duel_id=challenge.challenge_id,
+            opponent_id=challenge.p1_id,
+            opponent_username=challenge.p1_username,
             excluded_names=initial_excl,
         )
     except PvPDraftError as exc:
-        await message.reply_text(f"❌ {exc}")
+        await query.answer(str(exc)[:180], show_alert=True)
         return
 
+    # Send secret 11-slot Draft Boards strictly to BOTH players' Bot DMs!
+    sent_dm_records: list[tuple[DraftSession, int | None]] = []
+    failed_user: str | None = None
     for d in (d1, d2):
         desc = _describe_drawn_card_blind(d.current_card) if d.current_card else None
-        sent = await message.reply_text(
-            _format_draft_board(d, current_card_desc=desc),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_draft_slot_keyboard(d),
+        try:
+            dm_msg = await context.bot.send_message(
+                chat_id=d.owner_id,
+                text=_format_draft_board(d, current_card_desc=desc),
+                parse_mode=ParseMode.HTML,
+                reply_markup=_draft_slot_keyboard(d),
+            )
+            dm_mid = getattr(dm_msg, "message_id", None)
+            d.message_id = int(dm_mid) if isinstance(dm_mid, int) else None
+            sent_dm_records.append((d, d.message_id))
+        except (Forbidden, BadRequest, TelegramError) as exc:
+            logger.info("Draft Duel DM send failed for %s (%s)", d.owner_username, exc)
+            failed_user = d.owner_username
+            break
+
+    if failed_user is not None:
+        # Roll back started drafts cleanly and keep challenge pending so players can open DM & retry Accept
+        await dm.cancel_draft(d1.draft_id)
+        await dm.cancel_draft(d2.draft_id)
+        for sent_d, sent_mid in sent_dm_records:
+            if sent_mid:
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=sent_d.owner_id,
+                        message_id=sent_mid,
+                        text="❌ Draft Duel paused — opponent hasn't opened Bot DM yet.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except TelegramError:
+                    pass
+        bot_uname = getattr(context.bot, "username", None)
+        dm_btn_row = (
+            [[InlineKeyboardButton("🤖 Open Bot DM", url=f"https://t.me/{bot_uname}")]]
+            if bot_uname
+            else []
         )
-        sent_id = getattr(sent, "message_id", None)
-        d.message_id = int(sent_id) if isinstance(sent_id, int) else None
-        await dm.save_draft(d)
+        dm_btn_row.append(
+            [
+                InlineKeyboardButton("✅ Accept Duel", callback_data=f"ddch:{challenge.challenge_id}:acc"),
+                InlineKeyboardButton("❌ Decline", callback_data=f"ddch:{challenge.challenge_id}:dec"),
+            ]
+        )
+        try:
+            await query.edit_message_text(
+                f"{_render_duel_challenge_text(challenge)}\n\n"
+                f"⚠️ Couldn't message <b>{html.escape(failed_user)}</b> in Bot DM! "
+                "Open Bot DM & press <code>/start</code>, then tap <b>✅ Accept Duel</b> again.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(dm_btn_row),
+            )
+        except BadRequest:
+            pass
+        await query.answer(f"{failed_user} must start Bot DM first!", show_alert=True)
+        return
+
+    await dm.save_draft(d1)
+    await dm.save_draft(d2)
+    challenge.status = "accepted"
+    await dm.save_duel_challenge(challenge)
+
+    bot_uname = getattr(context.bot, "username", None)
+    dm_markup = (
+        InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📩 Open Bot DM to Draft", url=f"https://t.me/{bot_uname}")]]
+        )
+        if bot_uname
+        else None
+    )
+    try:
+        await query.edit_message_text(
+            "✅ <b>BLIND DRAFT DUEL ACCEPTED!</b>\n"
+            f"<b>{html.escape(challenge.p1_username)}</b> vs <b>{html.escape(challenge.p2_username)}</b>\n\n"
+            "📩 Secret 11-slot Draft Boards sent to both players' <b>Bot DMs</b>!\n"
+            "⏱ Draft all 11 slots within 60 seconds (Super Over launches here once both finish).",
+            parse_mode=ParseMode.HTML,
+            reply_markup=dm_markup,
+        )
+    except BadRequest:
+        pass
 
     if getattr(context, "job_queue", None) is not None:
         context.job_queue.run_once(
             _duel_timeout_job,
             when=60,
-            data={"duel_id": duel_id, "chat_id": chat.id},
-            name=f"draftduel_{duel_id}",
+            data={"duel_id": challenge.challenge_id, "chat_id": challenge.chat_id},
+            name=f"draftduel_{challenge.challenge_id}",
         )
+    await query.answer("Duel accepted! Check your Bot DM to draft!")
 
 
 async def draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle `drft:<draft_id>:<slot>` single-message Blind Draft Duel placements."""
+    """Handle `drft:<draft_id>:<slot>` single-message DM Blind Draft Duel placements."""
     query = update.callback_query
     if query is None or not query.data:
         return
@@ -315,17 +554,20 @@ async def draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.answer(f"Locked into {_SLOT_DISPLAY_LABELS.get(slot, slot)}!")
         return
 
-    # Draft Duel board complete!
+    # Draft Duel board complete in DM!
     try:
         await query.edit_message_text(
             _format_draft_board(draft)
-            + "\n\n✅ <b>Draft Locked! Waiting for opponent or launching Super Over...</b>",
+            + "\n\n✅ <b>Draft Locked! Waiting for opponent or launching Super Over in group chat...</b>",
             parse_mode=ParseMode.HTML,
         )
     except BadRequest:
         pass
+    launched = False
     if draft.duel_id:
-        await _maybe_launch_duel_pvp(
+        launched = await _maybe_launch_duel_pvp(
             context, duel_id=draft.duel_id, chat_id=draft.chat_id
         )
-    await query.answer("Draft squad locked!")
+    await query.answer(
+        "Draft locked! Battle started in group chat!" if launched else "Draft squad locked!"
+    )

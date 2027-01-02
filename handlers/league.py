@@ -11,24 +11,19 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
-from config import FORMAT_LABELS, settings
+from config import settings
 from handlers import (
     get_callback_dedup,
     get_clubhouse_manager,
-    get_collection_manager,
     get_currency_manager,
     get_dataset_manager,
     get_league_manager,
 )
-from services.clubhouse_manager import (
-    MAX_IMPACT_PLAYERS,
-    MAX_STARTING_XI,
-    MAX_SUBSTITUTES,
-    ClubhouseError,
-    ClubhouseSquad,
-    SlotType,
+from handlers.lineup_dm import (
+    build_dm_lineup_keyboard,
+    format_dm_lineup_text,
+    handle_dm_lineup_action,
 )
-from services.collection_manager import CollectionError
 from services.league_manager import (
     MAX_LEAGUE_TEAMS,
     MIN_HUMAN_PLAYERS,
@@ -39,7 +34,6 @@ from services.league_manager import (
 logger = logging.getLogger(__name__)
 
 _PREP_TIMEOUT_SECONDS = 60
-_CARDS_PER_PAGE = 6
 
 
 def _format_lobby_text(lobby: LeagueLobby) -> str:
@@ -102,65 +96,6 @@ def _lobby_keyboard(lobby: LeagueLobby) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("⚡ Force Start (Admin)", callback_data=f"lg:{lid}:force"),
-            ],
-        ]
-    )
-
-
-def _format_prep_dm_text(
-    lobby: LeagueLobby,
-    squad: ClubhouseSquad,
-    *,
-    clubhouse_name: str,
-    errors: list[str] | None = None,
-) -> str:
-    lines = [
-        f"🏆 <b>Tournament Lineup Prep — {html.escape(clubhouse_name)}</b>",
-        "<i>Set your 1–11 batting order or edit players before matches kick off!</i>",
-        "",
-        f"<b>Batting Order ({len(squad.starting_xi)}/{MAX_STARTING_XI}):</b>",
-    ]
-    for i, c in enumerate(squad.starting_xi, start=1):
-        lines.append(f"{i}. <b>{html.escape(c['name'])}</b> ({FORMAT_LABELS.get(c['format'], c['format'].upper())})")
-    if not squad.starting_xi:
-        lines.append("<i>Empty</i>")
-
-    lines.append("")
-    if squad.impact_player:
-        lines.append(
-            f"<b>⚡ Impact:</b> {html.escape(squad.impact_player['name'])} "
-            f"({FORMAT_LABELS.get(squad.impact_player['format'], squad.impact_player['format'].upper())})"
-        )
-    else:
-        lines.append("<b>⚡ Impact:</b> <i>None</i>")
-
-    sub_names = ", ".join(
-        f"{c['name']} ({c['format'].upper()})" for c in squad.substitutes
-    ) or "None"
-    lines.append(f"<b>🪑 Subs ({len(squad.substitutes)}/{MAX_SUBSTITUTES}):</b> {html.escape(sub_names)}")
-
-    if errors:
-        lines.append("")
-        lines.append("⚠️ <b>Fix before confirming:</b> " + html.escape(errors[0]))
-    return "\n".join(lines)
-
-
-def _prep_dm_keyboard(league_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("↕ Reorder Batting XI", callback_data=f"tord:{league_id}:order"),
-            ],
-            [
-                InlineKeyboardButton("➕ Add / Swap XI", callback_data=f"tord:{league_id}:pick:xi:0"),
-                InlineKeyboardButton("⚡ Change Impact", callback_data=f"tord:{league_id}:pick:impact:0"),
-            ],
-            [
-                InlineKeyboardButton("🪑 Add Sub", callback_data=f"tord:{league_id}:pick:sub:0"),
-                InlineKeyboardButton("➖ Remove Card", callback_data=f"tord:{league_id}:rem"),
-            ],
-            [
-                InlineKeyboardButton("✅ Confirm Lineup Ready", callback_data=f"tord:{league_id}:ready"),
             ],
         ]
     )
@@ -301,24 +236,34 @@ async def _enter_prep_and_dm_players(
 
     lobby = await lm.begin_prep_phase(league_id=league_id)
     datasets = await dm.read_all_formats()
+    all_confirmed = False
 
     for team_entry in lobby.teams:
         uid = int(team_entry["user_id"])
         cname = str(team_entry.get("clubhouse_name") or "Clubhouse")
         val = await cm.validate_league_squad(uid, dataset_manager=dm, datasets=datasets)
-        dm_text = _format_prep_dm_text(
-            lobby, val["squad"], clubhouse_name=cname, errors=val["errors"]
+        dm_text = format_dm_lineup_text(
+            val["squad"],
+            title=f"🏆 Tournament Lineup Prep — {cname}",
+            subtitle="Set your 1–11 batting order, swap XI, Impact, or Subs before matches kick off!",
+            errors=val["errors"],
         )
         try:
             await context.bot.send_message(
                 chat_id=uid,
                 text=dm_text,
                 parse_mode=ParseMode.HTML,
-                reply_markup=_prep_dm_keyboard(league_id),
+                reply_markup=build_dm_lineup_keyboard(
+                    "tord", league_id, confirm_label="✅ Confirm Lineup Ready"
+                ),
             )
         except (Forbidden, BadRequest, TelegramError) as exc:
             logger.info("Could not DM manager %s for tournament prep (%s); auto-readying", uid, exc)
-            lobby, _ = await lm.mark_prep_confirmed(league_id=league_id, user_id=uid)
+            lobby, all_confirmed = await lm.mark_prep_confirmed(league_id=league_id, user_id=uid)
+
+    if all_confirmed:
+        await _launch_tournament_run(context, league_id=league_id)
+        return lobby
 
     if lobby.message_id:
         try:
@@ -529,7 +474,7 @@ async def league_callback(
 async def tord_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Handle DM `tord:<league_id>:...` lineup ordering, add, remove, and confirm actions."""
+    """Handle DM `tord:<league_id>:...` lineup ordering, add, swap, remove, and confirm actions."""
     query = update.callback_query
     if query is None or not query.data:
         return
@@ -549,10 +494,9 @@ async def tord_callback(
         await query.answer("Invalid lineup action.", show_alert=True)
         return
 
-    league_id, action = parts[1], parts[2]
+    league_id = parts[1]
     lm = get_league_manager(context)
     cm = get_clubhouse_manager(context)
-    col = get_collection_manager(context)
     dm = get_dataset_manager(context)
 
     lobby = await lm.get_league(league_id)
@@ -566,186 +510,26 @@ async def tord_callback(
     team_entry = next(t for t in lobby.teams if int(t["user_id"]) == clicker.id)
     cname = str(team_entry.get("clubhouse_name") or "Clubhouse")
 
-    if action == "view":
-        val = await cm.validate_league_squad(clicker.id, dataset_manager=dm)
-        await query.edit_message_text(
-            _format_prep_dm_text(lobby, val["squad"], clubhouse_name=cname, errors=val["errors"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_prep_dm_keyboard(league_id),
-        )
-        await query.answer()
-        return
+    async def _validate(uid: int) -> tuple[Any, list[str]]:
+        val = await cm.validate_league_squad(uid, dataset_manager=dm)
+        return val["squad"], list(val["errors"])
 
-    if action == "order":
-        squad = await cm.get_squad(clicker.id)
-        rows = []
-        for idx, c in enumerate(squad.starting_xi):
-            fmt_l = FORMAT_LABELS.get(c["format"], c["format"].upper())
-            row = [InlineKeyboardButton(f"#{idx + 1} {c['name']} ({fmt_l})", callback_data=f"tord:{league_id}:view")]
-            if idx > 0:
-                row.append(InlineKeyboardButton("⬆", callback_data=f"tord:{league_id}:mv:{idx}:up"))
-            if idx + 1 < len(squad.starting_xi):
-                row.append(InlineKeyboardButton("⬇", callback_data=f"tord:{league_id}:mv:{idx}:dn"))
-            rows.append(row)
-        rows.append([InlineKeyboardButton("⬅ Done Ordering", callback_data=f"tord:{league_id}:view")])
-        await query.edit_message_text(
-            f"<b>↕ Reorder Batting Order — {html.escape(cname)}</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
-        await query.answer()
-        return
-
-    if action == "mv" and len(parts) == 5 and parts[3].isdigit() and parts[4] in {"up", "dn"}:
-        squad = await cm.move_xi_slot(
-            clicker.id,
-            from_index=int(parts[3]),
-            direction="up" if parts[4] == "up" else "down",
-        )
-        rows = []
-        for idx, c in enumerate(squad.starting_xi):
-            fmt_l = FORMAT_LABELS.get(c["format"], c["format"].upper())
-            row = [InlineKeyboardButton(f"#{idx + 1} {c['name']} ({fmt_l})", callback_data=f"tord:{league_id}:view")]
-            if idx > 0:
-                row.append(InlineKeyboardButton("⬆", callback_data=f"tord:{league_id}:mv:{idx}:up"))
-            if idx + 1 < len(squad.starting_xi):
-                row.append(InlineKeyboardButton("⬇", callback_data=f"tord:{league_id}:mv:{idx}:dn"))
-            rows.append(row)
-        rows.append([InlineKeyboardButton("⬅ Done Ordering", callback_data=f"tord:{league_id}:view")])
-        try:
-            await query.edit_message_text(
-                f"<b>↕ Reorder Batting Order — {html.escape(cname)}</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(rows),
-            )
-        except BadRequest:
-            pass
-        await query.answer("Moved!")
-        return
-
-    if action == "pick" and len(parts) == 5 and parts[3] in {"xi", "impact", "sub"}:
-        slot_type: SlotType = parts[3]  # type: ignore[assignment]
-        page = int(parts[4]) if parts[4].isdigit() else 0
-        owned = await col.get_user_cards(clicker.id)
-        squad = await cm.get_squad(clicker.id)
-        total = len(owned)
-        total_pages = max(1, (total + _CARDS_PER_PAGE - 1) // _CARDS_PER_PAGE)
-        safe_page = max(0, min(page, total_pages - 1))
-        chunk = owned[safe_page * _CARDS_PER_PAGE : (safe_page + 1) * _CARDS_PER_PAGE]
-        rows = []
-        for off, card in enumerate(chunk):
-            idx = safe_page * _CARDS_PER_PAGE + off
-            fmt_l = FORMAT_LABELS.get(card["format"], str(card["format"]).upper())
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"{card['name']} ({fmt_l})",
-                        callback_data=f"tord:{league_id}:add:{slot_type}:{idx}:{safe_page}",
-                    )
-                ]
-            )
-        nav = []
-        if safe_page > 0:
-            nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"tord:{league_id}:pick:{slot_type}:{safe_page - 1}"))
-        nav.append(InlineKeyboardButton("⬅ Lineup", callback_data=f"tord:{league_id}:view"))
-        if safe_page + 1 < total_pages:
-            nav.append(InlineKeyboardButton("Next ▶", callback_data=f"tord:{league_id}:pick:{slot_type}:{safe_page + 1}"))
-        rows.append(nav)
-        await query.edit_message_text(
-            _format_prep_dm_text(lobby, squad, clubhouse_name=cname),
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
-        await query.answer()
-        return
-
-    if action == "add" and len(parts) == 6 and parts[3] in {"xi", "impact", "sub"}:
-        slot_type = parts[3]  # type: ignore[assignment]
-        idx = int(parts[4]) if parts[4].isdigit() else -1
-        owned = await col.get_user_cards(clicker.id)
-        if not (0 <= idx < len(owned)):
-            await query.answer("Card not found.", show_alert=True)
-            return
-        picked = owned[idx]
-        try:
-            await cm.assign_card(
-                clicker.id,
-                slot_type=slot_type,
-                player_name=str(picked["name"]),
-                fmt=str(picked["format"]),
-                owned_cards=owned,
-            )
-        except ClubhouseError as exc:
-            await query.answer(str(exc)[:180], show_alert=True)
-            return
-        val = await cm.validate_league_squad(clicker.id, dataset_manager=dm)
-        await query.edit_message_text(
-            _format_prep_dm_text(lobby, val["squad"], clubhouse_name=cname, errors=val["errors"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_prep_dm_keyboard(league_id),
-        )
-        await query.answer(f"Added {picked['name']}!")
-        return
-
-    if action == "rem":
-        squad = await cm.get_squad(clicker.id)
-        assigned = (
-            [("XI", c) for c in squad.starting_xi]
-            + ([("Imp", squad.impact_player)] if squad.impact_player else [])
-            + [("Sub", c) for c in squad.substitutes]
-        )
-        rows = [
-            [
-                InlineKeyboardButton(
-                    f"✕ [{tag}] {card['name']} ({card['format'].upper()})",
-                    callback_data=f"tord:{league_id}:del:{i}",
-                )
-            ]
-            for i, (tag, card) in enumerate(assigned)
-        ]
-        rows.append([InlineKeyboardButton("⬅ Lineup", callback_data=f"tord:{league_id}:view")])
-        await query.edit_message_text(
-            f"<b>➖ Remove Card — {html.escape(cname)}</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
-        await query.answer()
-        return
-
-    if action == "del" and len(parts) == 4 and parts[3].isdigit():
-        pos = int(parts[3])
-        squad = await cm.get_squad(clicker.id)
-        assigned = (
-            list(squad.starting_xi)
-            + ([squad.impact_player] if squad.impact_player else [])
-            + list(squad.substitutes)
-        )
-        if not (0 <= pos < len(assigned)):
-            await query.answer("Card not found.", show_alert=True)
-            return
-        target = assigned[pos]
-        await cm.remove_card(clicker.id, player_name=target["name"], fmt=target["format"])
-        val = await cm.validate_league_squad(clicker.id, dataset_manager=dm)
-        await query.edit_message_text(
-            _format_prep_dm_text(lobby, val["squad"], clubhouse_name=cname, errors=val["errors"]),
-            parse_mode=ParseMode.HTML,
-            reply_markup=_prep_dm_keyboard(league_id),
-        )
-        await query.answer(f"Removed {target['name']}")
-        return
-
-    if action == "ready":
+    async def _confirm() -> None:
         val = await cm.validate_league_squad(clicker.id, dataset_manager=dm)
         if not val["valid"]:
             await query.answer(val["errors"][0][:180], show_alert=True)
             return
-        lobby, all_confirmed = await lm.mark_prep_confirmed(
+        updated_lobby, all_confirmed = await lm.mark_prep_confirmed(
             league_id=league_id, user_id=clicker.id
         )
         try:
             await query.edit_message_text(
                 f"✅ <b>Lineup Confirmed for {html.escape(cname)}!</b>\n"
-                + ("🚀 All managers ready — tournament starting now!" if all_confirmed else "⏳ Waiting for remaining managers..."),
+                + (
+                    "🚀 All managers ready — tournament starting now!"
+                    if all_confirmed
+                    else "⏳ Waiting for remaining managers..."
+                ),
                 parse_mode=ParseMode.HTML,
             )
         except BadRequest:
@@ -756,18 +540,29 @@ async def tord_callback(
             await _launch_tournament_run(context, league_id=league_id)
             return
 
-        if lobby.message_id:
+        if updated_lobby.message_id:
             try:
                 await context.bot.edit_message_text(
-                    chat_id=lobby.chat_id,
-                    message_id=lobby.message_id,
-                    text=_format_prep_group_text(lobby),
+                    chat_id=updated_lobby.chat_id,
+                    message_id=updated_lobby.message_id,
+                    text=_format_prep_group_text(updated_lobby),
                     parse_mode=ParseMode.HTML,
-                    reply_markup=_lobby_keyboard(lobby),
+                    reply_markup=_lobby_keyboard(updated_lobby),
                 )
             except TelegramError:
                 pass
         await query.answer("Lineup confirmed!")
-        return
 
-    await query.answer("Unsupported lineup action.", show_alert=True)
+    await handle_dm_lineup_action(
+        query=query,
+        context=context,
+        clicker_id=clicker.id,
+        prefix="tord",
+        scope_id=league_id,
+        parts=parts,
+        title=f"🏆 Tournament Lineup Prep — {cname}",
+        subtitle="Set your 1–11 batting order, swap XI, Impact, or Subs before matches kick off!",
+        confirm_label="✅ Confirm Lineup Ready",
+        validate_fn=_validate,
+        on_confirm=_confirm,
+    )

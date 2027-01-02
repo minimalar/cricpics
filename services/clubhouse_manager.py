@@ -924,6 +924,118 @@ class ClubhouseManager:
 
         return await self.save_squad(squad)
 
+    async def swap_xi_slot(
+        self,
+        user_id: int,
+        *,
+        xi_index: int,
+        player_name: str,
+        fmt: str,
+        owned_cards: list[dict[str, Any]],
+        sport: str = "cricket",
+        card_uid: str | None = None,
+    ) -> ClubhouseSquad:
+        """Replace/swap an owned card directly into Starting XI slot `xi_index` (0-indexed)."""
+        norm_fmt = normalize_format(fmt)
+        target_key = canonical_name_key(player_name)
+
+        matched_owned = next(
+            (
+                card
+                for card in owned_cards
+                if str(card.get("format", "")).casefold() == norm_fmt
+                and canonical_name_key(str(card.get("name", ""))) == target_key
+            ),
+            None,
+        )
+        if matched_owned is None:
+            raise ClubhouseError("You can only place cards that you own into your Clubhouse.")
+
+        squad = await self.get_squad(user_id, sport=sport)
+        if xi_index < 0 or xi_index >= len(squad.starting_xi):
+            raise ClubhouseError("Invalid Starting XI slot index for swap.")
+
+        current_xi_card = squad.starting_xi[xi_index]
+        # Allow swapping in another format of the player currently sitting in `xi_index`,
+        # otherwise enforce one-format-per-player across the rest of the squad.
+        for idx, c in enumerate(squad.starting_xi):
+            if idx != xi_index and canonical_name_key(c["name"]) == target_key and c["format"] != norm_fmt:
+                raise ClubhouseError(
+                    f"{c['name']} ({c['format'].upper()}) is already in your Clubhouse! Only one format per player is allowed."
+                )
+        for c in squad.substitutes:
+            if canonical_name_key(c["name"]) == target_key and c["format"] != norm_fmt:
+                raise ClubhouseError(
+                    f"{c['name']} ({c['format'].upper()}) is already in your Clubhouse! Only one format per player is allowed."
+                )
+        if (
+            squad.impact_player is not None
+            and canonical_name_key(squad.impact_player["name"]) == target_key
+            and squad.impact_player["format"] != norm_fmt
+        ):
+            raise ClubhouseError(
+                f"{squad.impact_player['name']} ({squad.impact_player['format'].upper()}) is already in your Clubhouse! Only one format per player is allowed."
+            )
+
+        # If incoming card is already in Starting XI at another index, swap those two XI positions.
+        existing_xi_idx = next(
+            (
+                i
+                for i, c in enumerate(squad.starting_xi)
+                if canonical_name_key(c["name"]) == target_key and c["format"] == norm_fmt
+            ),
+            None,
+        )
+        if existing_xi_idx is not None:
+            if existing_xi_idx == xi_index:
+                return squad
+            squad.starting_xi[xi_index], squad.starting_xi[existing_xi_idx] = (
+                squad.starting_xi[existing_xi_idx],
+                squad.starting_xi[xi_index],
+            )
+            return await self.save_squad(squad)
+
+        chosen_uid = (
+            str(card_uid)
+            if card_uid
+            else (
+                str(matched_owned["uid"])
+                if matched_owned.get("uid")
+                else (
+                    str(matched_owned["uids"][0])
+                    if matched_owned.get("uids")
+                    else new_card_uid()
+                )
+            )
+        )
+        incoming_card = {
+            "uid": chosen_uid,
+            "name": str(matched_owned.get("name", player_name)).strip(),
+            "format": norm_fmt,
+        }
+
+        # If incoming card was a substitute or impact player, swap displaced XI card into that bench slot!
+        sub_idx = next(
+            (
+                i
+                for i, c in enumerate(squad.substitutes)
+                if canonical_name_key(c["name"]) == target_key and c["format"] == norm_fmt
+            ),
+            None,
+        )
+        was_impact = (
+            squad.impact_player is not None
+            and canonical_name_key(squad.impact_player["name"]) == target_key
+            and squad.impact_player["format"] == norm_fmt
+        )
+        squad.starting_xi[xi_index] = incoming_card
+        if sub_idx is not None:
+            squad.substitutes[sub_idx] = dict(current_xi_card)
+        elif was_impact:
+            squad.impact_player = dict(current_xi_card)
+
+        return await self.save_squad(squad)
+
     async def clear_squad(
         self, user_id: int, *, sport: str = "cricket"
     ) -> ClubhouseSquad:

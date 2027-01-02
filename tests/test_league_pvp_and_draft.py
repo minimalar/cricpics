@@ -9,12 +9,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from telegram.error import Forbidden
+
 from config import Settings
 from handlers import CallbackDeduplicator
-from handlers.draft import draft_callback, draftduel_command
+from handlers.draft import draft_callback, draftduel_challenge_callback, draftduel_command
 from handlers.admin import PUBLIC_BOT_COMMANDS
 from handlers.league import league_callback, league_command, tord_callback
-from handlers.pvp import pvp_callback, vs_command
+from handlers.pvp import pord_callback, pvp_callback, vs_command
 from handlers.start import (
     ONBOARD_CLUBHOUSE_NAME,
     onboard_clubhouse_name_handler,
@@ -431,6 +433,26 @@ async def test_8_team_league_rules_min_5_humans_one_per_user_and_200_prize(tmp_p
     after_xi = (await ch_mgr.get_squad(humans[0].id)).starting_xi
     assert after_xi[0]["name"] == before_xi[1]["name"]
 
+    # First human swaps an owned bench card (owned idx 12) directly into full XI slot #1 via DM!
+    col_mgr: CollectionManager = ctx.bot_data["collection_manager"]
+    owned_h0 = await col_mgr.get_user_cards(humans[0].id)
+    target_sub_idx = next(i for i, c in enumerate(owned_h0) if c["name"] == cards[12][0])
+    target_page = target_sub_idx // 6
+    q_add_full = SimpleNamespace(
+        id="tord-add-full", data=f"tord:{lid}:add:xi:{target_sub_idx}:{target_page}", from_user=humans[0],
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await tord_callback(SimpleNamespace(callback_query=q_add_full), ctx)
+    swap_markup = q_add_full.edit_message_text.call_args.kwargs["reply_markup"]
+    assert f"tord:{lid}:swxi:{target_sub_idx}:1" in [b.callback_data for r in swap_markup.inline_keyboard for b in r]
+    q_sw = SimpleNamespace(
+        id="tord-swxi", data=f"tord:{lid}:swxi:{target_sub_idx}:1", from_user=humans[0],
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await tord_callback(SimpleNamespace(callback_query=q_sw), ctx)
+    swapped_xi = (await ch_mgr.get_squad(humans[0].id)).starting_xi
+    assert len(swapped_xi) == 11 and swapped_xi[1]["name"] == cards[12][0]
+
     # All 5 humans confirm ready in DM -> auto-launches tournament and posts 2 group messages!
     for idx, h in enumerate(humans):
         q_rdy = SimpleNamespace(
@@ -461,7 +483,7 @@ async def test_1v1_turn_based_pvp_super_over_secret_turns(tmp_path: Path) -> Non
     group_chat = SimpleNamespace(id=-100777, type="supergroup")
     ctx.args = []
     vs_msg = SimpleNamespace(
-        reply_text=AsyncMock(),
+        reply_text=AsyncMock(return_value=SimpleNamespace(message_id=7001)),
         reply_to_message=SimpleNamespace(from_user=p2),
         entities=(),
     )
@@ -474,15 +496,49 @@ async def test_1v1_turn_based_pvp_super_over_secret_turns(tmp_path: Path) -> Non
     await pvp_callback(SimpleNamespace(callback_query=q_bad), ctx)
     assert q_bad.answer.call_args.kwargs["show_alert"] is True
 
-    # P2 accepts -> Heads/Tails
+    # P2 accepts -> sends DM lineup order prep to BOTH p1 and p2!
     q_acc = SimpleNamespace(id="pvp-acc", data=acc_cb, from_user=p2, answer=AsyncMock(), edit_message_text=AsyncMock())
     await pvp_callback(SimpleNamespace(callback_query=q_acc), ctx)
-    toss_cb = q_acc.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    assert ctx.bot.send_message.call_count == 2
+    dm_chat_ids = {call.kwargs["chat_id"] for call in ctx.bot.send_message.call_args_list}
+    assert dm_chat_ids == {p1.id, p2.id}
+
+    pvp_mgr: PvPManager = ctx.bot_data["pvp_manager"]
+    m_prep = await pvp_mgr.get_match(mid)
+    assert m_prep.phase == "LINEUP_PREP"
+
+    # P1 reorders slot #2 -> #1 in Bot DM via pord:{mid}:mv:1:up!
+    ch_mgr: ClubhouseManager = ctx.bot_data["clubhouse_manager"]
+    p1_before = (await ch_mgr.get_squad(p1.id)).starting_xi
+    q_p1_mv = SimpleNamespace(
+        id="pord-mv1", data=f"pord:{mid}:mv:1:up", from_user=p1,
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await pord_callback(SimpleNamespace(callback_query=q_p1_mv), ctx)
+    p1_after = (await ch_mgr.get_squad(p1.id)).starting_xi
+    assert p1_after[0]["name"] == p1_before[1]["name"]
+
+    # Both players tap Ready in DM -> transitions group message to TOSS_CALL with updated batting order!
+    q_p1_rdy = SimpleNamespace(
+        id="pord-rdy1", data=f"pord:{mid}:ready", from_user=p1,
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await pord_callback(SimpleNamespace(callback_query=q_p1_rdy), ctx)
+    assert (await pvp_mgr.get_match(mid)).phase == "LINEUP_PREP"
+
+    q_p2_rdy = SimpleNamespace(
+        id="pord-rdy2", data=f"pord:{mid}:ready", from_user=p2,
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await pord_callback(SimpleNamespace(callback_query=q_p2_rdy), ctx)
+    m_toss_ready = await pvp_mgr.get_match(mid)
+    assert m_toss_ready.phase == "TOSS_CALL"
+    assert m_toss_ready.team_p1["batting_order"][0]["name"] == p1_before[1]["name"]
+    toss_cb = ctx.bot.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
 
     # P2 calls Heads -> toss_winner chooses Bat
     q_toss = SimpleNamespace(id="pvp-toss", data=toss_cb, from_user=p2, answer=AsyncMock(), edit_message_text=AsyncMock())
     await pvp_callback(SimpleNamespace(callback_query=q_toss), ctx)
-    pvp_mgr = ctx.bot_data["pvp_manager"]
     m_after_toss = await pvp_mgr.get_match(mid)
     toss_winner = p1 if m_after_toss.toss_winner_id == p1.id else p2
     choose_cb = q_toss.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
@@ -513,6 +569,33 @@ async def test_1v1_turn_based_pvp_super_over_secret_turns(tmp_path: Path) -> Non
         if cb.startswith(f"pvp:{mid}:bat:"):
             assert "attack" not in rendered_text.casefold()
             assert "locked in their shot" in rendered_text
+
+
+@pytest.mark.asyncio
+async def test_vs_dm_blocked_fallback_advances_to_toss(tmp_path: Path) -> None:
+    ctx = _build_env(tmp_path)
+    cards = await _seed_standard_roster(ctx)
+    p1 = SimpleNamespace(id=3101, username="p1b", full_name="P1B", is_bot=False)
+    p2 = SimpleNamespace(id=3102, username="p2b", full_name="P2B", is_bot=False)
+    await _give_valid_league_clubhouse(ctx, p1.id, "p1b", "Alpha B XI", cards)
+    await _give_valid_league_clubhouse(ctx, p2.id, "p2b", "Omega B XI", cards)
+
+    group_chat = SimpleNamespace(id=-100778, type="supergroup")
+    vs_msg = SimpleNamespace(
+        reply_text=AsyncMock(return_value=SimpleNamespace(message_id=7101)),
+        reply_to_message=SimpleNamespace(from_user=p2),
+        entities=(),
+    )
+    await vs_command(SimpleNamespace(effective_user=p1, effective_chat=group_chat, effective_message=vs_msg), ctx)
+    acc_cb = vs_msg.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    mid = acc_cb.split(":")[1]
+
+    # Simulate neither user having opened Bot DM
+    ctx.bot.send_message = AsyncMock(side_effect=Forbidden("bot was blocked by the user"))
+    q_acc = SimpleNamespace(id="pvp-acc-blk", data=acc_cb, from_user=p2, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await pvp_callback(SimpleNamespace(callback_query=q_acc), ctx)
+    m = await ctx.bot_data["pvp_manager"].get_match(mid)
+    assert m.phase == "TOSS_CALL"
 
 
 @pytest.mark.asyncio
@@ -566,17 +649,53 @@ async def test_draftduel_unique_players_hidden_roles_2_pace_2_spin_and_no_solo_d
         await col.grant_card(u1.id, n, fmt, username="drafter1")
     await col.grant_card(u1.id, "MS Dhoni", "odi", username="drafter1")
 
+    # Step A: /draftduel sends ONE Accept/Decline challenge in group chat (NOT drafting in group chat!)
     duel_msg = SimpleNamespace(
         reply_text=AsyncMock(return_value=SimpleNamespace(message_id=501)),
         reply_to_message=SimpleNamespace(from_user=u2),
         entities=(),
     )
     await draftduel_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=duel_msg), ctx)
-    assert duel_msg.reply_text.call_count == 2
+    assert duel_msg.reply_text.call_count == 1
+    ch_markup = duel_msg.reply_text.call_args.kwargs["reply_markup"]
+    acc_cb = ch_markup.inline_keyboard[0][0].callback_data
+    dec_cb = ch_markup.inline_keyboard[0][1].callback_data
+    assert acc_cb.startswith("ddch:")
 
-    txt1 = duel_msg.reply_text.call_args_list[0].args[0]
-    m1_markup = duel_msg.reply_text.call_args_list[0].kwargs["reply_markup"]
-    m2_markup = duel_msg.reply_text.call_args_list[1].kwargs["reply_markup"]
+    # Challenger (u1) or outsider cannot tap Accept; only challenged opponent (u2) can accept!
+    q_wrong_acc = SimpleNamespace(id="dd-wacc", data=acc_cb, from_user=u1, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await draftduel_challenge_callback(SimpleNamespace(callback_query=q_wrong_acc), ctx)
+    assert q_wrong_acc.answer.call_args.kwargs["show_alert"] is True
+    assert ctx.bot.send_message.call_count == 0
+
+    # If opponent hasn't opened Bot DM yet (Forbidden), keep challenge pending & don't leak to group!
+    ctx.bot.send_message = AsyncMock(side_effect=[SimpleNamespace(message_id=601), Forbidden("Cannot initiate DM")])
+    q_blk = SimpleNamespace(id="dd-blk", data=acc_cb, from_user=u2, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await draftduel_challenge_callback(SimpleNamespace(callback_query=q_blk), ctx)
+    assert q_blk.answer.call_args.kwargs["show_alert"] is True
+    assert "Start Bot DM" in q_blk.answer.call_args.args[0] or "start Bot DM" in q_blk.answer.call_args.args[0]
+
+    # Now opponent (u2) opens DM and taps Accept -> Draft Boards sent to BOTH Bot DMs (u1.id and u2.id)!
+    dm_sent_calls = []
+    async def _capture_dm(**kwargs):
+        dm_sent_calls.append(kwargs)
+        return SimpleNamespace(message_id=610 + len(dm_sent_calls))
+    ctx.bot.send_message = AsyncMock(side_effect=_capture_dm)
+
+    q_acc = SimpleNamespace(id="dd-acc", data=acc_cb, from_user=u2, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await draftduel_challenge_callback(SimpleNamespace(callback_query=q_acc), ctx)
+    assert len(dm_sent_calls) == 2
+    assert {c["chat_id"] for c in dm_sent_calls} == {u1.id, u2.id}
+    assert "Bot DMs" in q_acc.edit_message_text.call_args.args[0]
+
+    # Tapping Decline on an already accepted challenge is rejected cleanly!
+    q_dec_late = SimpleNamespace(id="dd-declate", data=dec_cb, from_user=u2, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await draftduel_challenge_callback(SimpleNamespace(callback_query=q_dec_late), ctx)
+    assert q_dec_late.answer.call_args.kwargs["show_alert"] is True
+
+    txt1 = dm_sent_calls[0]["text"]
+    m1_markup = dm_sent_calls[0]["reply_markup"]
+    m2_markup = dm_sent_calls[1]["reply_markup"]
 
     # Check 7 Batting + 2 Pace + 2 Spin slots (no WK!), AND zero roles/positions exposed!
     btn_texts = [b.text for row in m1_markup.inline_keyboard for b in row]
@@ -623,7 +742,7 @@ async def test_draftduel_unique_players_hidden_roles_2_pace_2_spin_and_no_solo_d
     # Slot 1 on u2's board MUST still be empty ("No. 1" button still present!)
     assert any(b.callback_data == f"drft:{d2_id}:1" for row in m2_markup.inline_keyboard for b in row)
 
-    # Finish drafting both players cleanly -> launches 1v1 Draft Duel PvP Toss!
+    # Finish drafting both players in DM cleanly -> launches 1v1 Draft Duel PvP Toss back in group chat!
     for idx, (owner_obj, curr_mk) in enumerate([(u1, m1_markup), (u2, m2_markup)]):
         step = 0
         while curr_mk is not None:
@@ -641,6 +760,7 @@ async def test_draftduel_unique_players_hidden_roles_2_pace_2_spin_and_no_solo_d
     names2 = {c["name"] for c in final_d2.slots.values() if c}
     assert names1.isdisjoint(names2)
 
-    assert ctx.bot.send_message.called
-    pvp_post = ctx.bot.send_message.call_args.kwargs["text"]
-    assert "1v1 SUPER OVER CLASH" in pvp_post
+    # Verify the PvP Super Over match was launched into the origin GROUP chat!
+    assert len(dm_sent_calls) == 3
+    assert dm_sent_calls[2]["chat_id"] == chat.id
+    assert "1v1 SUPER OVER CLASH" in dm_sent_calls[2]["text"]

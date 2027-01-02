@@ -131,6 +131,8 @@ class PvPMatch:
     phase: str = "CHALLENGE"
     match_ground: str = "Wankhede"
     is_draft_duel: bool = False
+    prep_confirmed: list[int] = field(default_factory=list)
+    dm_blocked: list[int] = field(default_factory=list)
     total_overs: int = 1  # Super Over by default; supports 1..5
     toss_winner_id: int | None = None
     toss_call_text: str = ""
@@ -168,6 +170,8 @@ class PvPMatch:
             "phase": self.phase,
             "match_ground": self.match_ground,
             "is_draft_duel": self.is_draft_duel,
+            "prep_confirmed": list(self.prep_confirmed),
+            "dm_blocked": list(self.dm_blocked),
             "total_overs": self.total_overs,
             "toss_winner_id": self.toss_winner_id,
             "toss_call_text": self.toss_call_text,
@@ -381,8 +385,83 @@ class PvPManager:
             raise PvPDraftError("This challenge is no longer active.")
         if actor_id != match.p2_id:
             raise PvPDraftError("Only the challenged opponent can accept.")
+        match.phase = "LINEUP_PREP"
+        match.prep_confirmed = []
+        match.dm_blocked = []
+        match.last_commentary = (
+            f"📋 {match.p2_username} accepted! Check Bot DM to set your Batting Order & Squad before the Toss!"
+        )
+        return await self.save_match(match)
+
+    async def confirm_prep(
+        self,
+        match_id: str,
+        actor_id: int,
+        *,
+        updated_team: TeamSpec | None = None,
+        match_ground: str | None = None,
+        dm_blocked: bool = False,
+    ) -> tuple[PvPMatch, bool]:
+        """Confirm `actor_id`'s DM lineup prep; moves match to TOSS_CALL once both confirm."""
+        match = await self.get_match(match_id)
+        if match is None or match.phase != "LINEUP_PREP":
+            raise PvPDraftError("Lineup setup is already closed for this match.")
+        if actor_id not in {match.p1_id, match.p2_id}:
+            raise PvPDraftError("Only match participants can confirm lineups.")
+
+        if updated_team is not None:
+            if actor_id == match.p1_id:
+                match.team_p1 = _team_spec_to_json(updated_team)
+            else:
+                match.team_p2 = _team_spec_to_json(updated_team)
+
+        if actor_id not in match.prep_confirmed:
+            match.prep_confirmed.append(actor_id)
+        if dm_blocked and actor_id not in match.dm_blocked:
+            match.dm_blocked.append(actor_id)
+
+        all_ready = {match.p1_id, match.p2_id}.issubset(set(match.prep_confirmed))
+        if all_ready:
+            if match_ground:
+                match.match_ground = match_ground
+            match.phase = "TOSS_CALL"
+            match.last_commentary = (
+                f"🪙 Lineups locked! {match.p2_username}, call Heads or Tails:"
+            )
+        else:
+            ready_label = match.p1_username if actor_id == match.p1_id else match.p2_username
+            wait_label = match.p2_username if actor_id == match.p1_id else match.p1_username
+            note = " (DM unavailable, using current XI)" if dm_blocked else " locked in DM"
+            match.last_commentary = (
+                f"✅ {ready_label}{note}! Waiting for {wait_label} in Bot DM..."
+            )
+
+        saved = await self.save_match(match)
+        return saved, all_ready
+
+    async def finalize_prep_timeout(
+        self,
+        match_id: str,
+        *,
+        team_p1: TeamSpec | None = None,
+        team_p2: TeamSpec | None = None,
+        match_ground: str | None = None,
+    ) -> PvPMatch | None:
+        """Auto-lock both XIs and advance LINEUP_PREP -> TOSS_CALL on timer expiry."""
+        match = await self.get_match(match_id)
+        if match is None or match.phase != "LINEUP_PREP":
+            return None
+        if team_p1 is not None:
+            match.team_p1 = _team_spec_to_json(team_p1)
+        if team_p2 is not None:
+            match.team_p2 = _team_spec_to_json(team_p2)
+        if match_ground:
+            match.match_ground = match_ground
+        match.prep_confirmed = [match.p1_id, match.p2_id]
         match.phase = "TOSS_CALL"
-        match.last_commentary = f"🪙 {match.p2_username} accepted! Call Heads or Tails:"
+        match.last_commentary = (
+            f"⏱ Prep timer finished — lineups locked! {match.p2_username}, call Heads or Tails:"
+        )
         return await self.save_match(match)
 
     async def decline_challenge(self, match_id: str, actor_id: int) -> PvPMatch:
@@ -610,6 +689,38 @@ class PvPManager:
 
 
 @dataclass
+class DraftDuelChallenge:
+    """Pending `/draftduel` group challenge awaiting opponent Accept/Decline."""
+
+    challenge_id: str
+    chat_id: int
+    p1_id: int
+    p2_id: int
+    p1_username: str
+    p2_username: str
+    message_id: int | None = None
+    status: str = "pending"  # pending | accepted | declined
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "challenge_id": self.challenge_id,
+            "chat_id": self.chat_id,
+            "p1_id": self.p1_id,
+            "p2_id": self.p2_id,
+            "p1_username": self.p1_username,
+            "p2_username": self.p2_username,
+            "message_id": self.message_id,
+            "status": self.status,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "DraftDuelChallenge":
+        return cls(**raw)
+
+
+@dataclass
 class DraftSession:
     """Blind Collection Draft session (`solo` Gauntlet or 1-half of `duel`)."""
 
@@ -748,7 +859,7 @@ class DraftManager:
                 with self.db.connection() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
-                            "SELECT status, state FROM draft_sessions WHERE mode = 'duel' AND state->>'duel_id' = %s",
+                            "SELECT status, state FROM draft_sessions WHERE mode = 'duel' AND status <> 'cancelled' AND state->>'duel_id' = %s",
                             (duel_id,),
                         )
                         rows = cur.fetchall()
@@ -766,8 +877,91 @@ class DraftManager:
             return [
                 DraftSession.from_dict(raw)
                 for raw in data["drafts"].values()
-                if isinstance(raw, dict) and raw.get("duel_id") == duel_id
+                if isinstance(raw, dict)
+                and raw.get("mode", "duel") == "duel"
+                and raw.get("status") != "cancelled"
+                and raw.get("duel_id") == duel_id
             ]
+
+    async def get_duel_challenge(self, challenge_id: str) -> DraftDuelChallenge | None:
+        if self.db is not None:
+            def _load() -> DraftDuelChallenge | None:
+                assert self.db is not None
+                with self.db.connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT status, state FROM draft_sessions WHERE draft_id = %s AND mode = 'challenge'",
+                            (f"ch_{challenge_id}",),
+                        )
+                        row = cur.fetchone()
+                if row is None:
+                    return None
+                st = dict(row[1] or {})
+                st["status"] = row[0]
+                return DraftDuelChallenge.from_dict(st)
+
+            return await asyncio.to_thread(_load)
+
+        async with self._lock:
+            data = _read_store(self.drafts_file, "drafts")
+            raw = data["drafts"].get(f"ch_{challenge_id}")
+            return DraftDuelChallenge.from_dict(raw) if isinstance(raw, dict) else None
+
+    async def save_duel_challenge(self, challenge: DraftDuelChallenge) -> DraftDuelChallenge:
+        challenge.updated_at = datetime.now(timezone.utc).isoformat()
+        payload = challenge.to_dict()
+        if self.db is not None:
+            def _save() -> DraftDuelChallenge:
+                assert self.db is not None
+                with self.db.connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO draft_sessions (draft_id, owner_id, mode, status, state, updated_at)
+                            VALUES (%s, %s, 'challenge', %s, %s, NOW())
+                            ON CONFLICT (draft_id) DO UPDATE SET
+                                status = EXCLUDED.status,
+                                state = EXCLUDED.state,
+                                updated_at = NOW()
+                            """,
+                            (f"ch_{challenge.challenge_id}", challenge.p1_id, challenge.status, Jsonb(payload)),
+                        )
+                    conn.commit()
+                return challenge
+
+            return await asyncio.to_thread(_save)
+
+        async with self._lock:
+            data = _read_store(self.drafts_file, "drafts")
+            data["drafts"][f"ch_{challenge.challenge_id}"] = payload
+            write_json_atomic(self.drafts_file, data)
+            return challenge
+
+    async def create_duel_challenge(
+        self,
+        *,
+        chat_id: int,
+        p1_id: int,
+        p2_id: int,
+        p1_username: str,
+        p2_username: str,
+    ) -> DraftDuelChallenge:
+        challenge = DraftDuelChallenge(
+            challenge_id=uuid.uuid4().hex[:10],
+            chat_id=chat_id,
+            p1_id=p1_id,
+            p2_id=p2_id,
+            p1_username=p1_username,
+            p2_username=p2_username,
+        )
+        return await self.save_duel_challenge(challenge)
+
+    async def cancel_draft(self, draft_id: str) -> None:
+        """Mark a draft session cancelled if DM delivery fails before drafting begins."""
+        draft = await self.get_draft(draft_id)
+        if draft is not None and draft.status == "drafting":
+            draft.status = "cancelled"
+            await self.save_draft(draft)
 
     async def start_draft(
         self,

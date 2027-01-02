@@ -44,7 +44,7 @@ from handlers.contracts import (
     contracted_command,
     settle_ended_auctions_and_notify,
 )
-from handlers.draft import draft_callback, draftduel_command
+from handlers.draft import draft_callback, draftduel_challenge_callback, draftduel_command
 from handlers.economy import (
     addcash_command,
     bal_command,
@@ -63,7 +63,7 @@ from handlers.inspect import (
 )
 from handlers.league import league_callback, league_command, tord_callback
 from handlers.players import players_command, players_filter_callback
-from handlers.pvp import pvp_callback, vs_command
+from handlers.pvp import pord_callback, pvp_callback, vs_command
 from handlers.removeplayer import removeplayer_callback, removeplayer_command
 from handlers.search import (
     process_due_searches,
@@ -434,6 +434,16 @@ def build_application(
     application.add_handler(
         CallbackQueryHandler(
             pvp_callback, pattern=r"^pvp:[0-9a-f]{10}:.+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            pord_callback, pattern=r"^pord:[0-9a-f]{10}:.+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            draftduel_challenge_callback, pattern=r"^ddch:[0-9a-f]{10}:(acc|dec)$"
         )
     )
     application.add_handler(
