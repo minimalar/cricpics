@@ -37,7 +37,6 @@ PUBLIC_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("clubhouse", "Set Cricket XI, Impact, 4 Subs & Stadium"),
     BotCommand("league", "Host or join an 8-Team Clubhouse Championship"),
     BotCommand("vs", "Challenge a player to 1v1 Super Over PvP"),
-    BotCommand("draft", "Blind Collection Draft Solo Gauntlet (+50 💮)"),
     BotCommand("draftduel", "1v1 60s Blind Draft & Super Over Clash"),
     BotCommand("contracted", "Unpack auction contracts into 4 cards"),
     BotCommand("win", "Claim an active group card drop"),

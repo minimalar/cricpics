@@ -58,7 +58,6 @@ def format_welcome_message() -> str:
         "• <code>/clubhouse</code> — Set your Cricket XI (11 + 1 Impact + 4 Subs) &amp; Stadium\n"
         "• <code>/league</code> / <code>/tournament</code> — Host/join 8-Team Championship (+200 💮)\n"
         "• <code>/vs @opponent</code> — Challenge a friend to 1v1 Turn-Based PvP\n"
-        "• <code>/draft</code> / <code>/showdown</code> — Blind Collection Draft Gauntlet (+50 💮)\n"
         "• <code>/draftduel @opponent</code> — 60s 1v1 Blind Draft Clash\n"
         "• <code>/contracted</code> — Unpack won auction contracts into 4 random cards\n"
         "• <code>/win &lt;cricketer name&gt;</code> — Claim a group card drop\n\n"
@@ -82,7 +81,6 @@ def format_cben_menu(*, is_owner: bool = False) -> str:
         "• <code>/clubhouse</code> — Cricket Clubhouse squad (11 + 1 Impact + 4 Subs) &amp; Stadium",
         "• <code>/league</code> (<code>/tournament</code>) — 8-Team Championship lobby (+200 💮)",
         "• <code>/vs</code> (<code>/duel</code>) <code>@opponent</code> — 1v1 Turn-Based PvP Super Over",
-        "• <code>/draft</code> (<code>/showdown</code>) — Solo Blind Draft Gauntlet (+50 💮)",
         "• <code>/draftduel @opponent</code> — 60s 1v1 Blind Draft Duel",
         "• <code>/contracted</code> — Unpack contracts into 4 random players",
         "• <code>/win &lt;cricketer name&gt;</code> — Claim a group drop",

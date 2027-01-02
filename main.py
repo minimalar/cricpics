@@ -44,7 +44,7 @@ from handlers.contracts import (
     contracted_command,
     settle_ended_auctions_and_notify,
 )
-from handlers.draft import draft_callback, draft_command, draftduel_command
+from handlers.draft import draft_callback, draftduel_command
 from handlers.economy import (
     addcash_command,
     bal_command,
@@ -345,7 +345,6 @@ def build_application(
     application.add_handler(CommandHandler("clubhouse", clubhouse_command))
     application.add_handler(CommandHandler(["league", "tournament"], league_command))
     application.add_handler(CommandHandler(["vs", "duel"], vs_command))
-    application.add_handler(CommandHandler(["draft", "showdown"], draft_command))
     application.add_handler(CommandHandler("draftduel", draftduel_command))
     application.add_handler(CommandHandler("contracted", contracted_command))
     application.add_handler(CommandHandler("win", win_command))

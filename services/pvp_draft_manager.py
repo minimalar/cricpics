@@ -27,6 +27,7 @@ from services.cricket_engine import (
     simulate_t20_match,
 )
 from services.dataset_manager import write_json_atomic
+from services.role_detection import analyze_player
 from utils.validators import canonical_name_key
 
 if TYPE_CHECKING:
@@ -44,11 +45,20 @@ DRAFT_SLOT_ORDER: tuple[str, ...] = (
     "5",
     "6",
     "7",
-    "8",
-    "WK",
-    "PACE",
-    "SPIN",
+    "PACE1",
+    "PACE2",
+    "SPIN1",
+    "SPIN2",
 )
+
+
+def _is_bowler_or_allrounder(rec: dict[str, Any]) -> bool:
+    """Return True iff the player's natural role is a Bowler or All-Rounder."""
+    role = str(rec.get("_detected_role") or "").strip()
+    if not role:
+        role = analyze_player(rec).role
+    role_l = role.casefold()
+    return ("bowler" in role_l) or ("all-rounder" in role_l)
 
 
 class PvPDraftError(RuntimeError):
@@ -120,6 +130,7 @@ class PvPMatch:
     message_id: int | None = None
     phase: str = "CHALLENGE"
     match_ground: str = "Wankhede"
+    is_draft_duel: bool = False
     total_overs: int = 1  # Super Over by default; supports 1..5
     toss_winner_id: int | None = None
     toss_call_text: str = ""
@@ -156,6 +167,7 @@ class PvPMatch:
             "message_id": self.message_id,
             "phase": self.phase,
             "match_ground": self.match_ground,
+            "is_draft_duel": self.is_draft_duel,
             "total_overs": self.total_overs,
             "toss_winner_id": self.toss_winner_id,
             "toss_call_text": self.toss_call_text,
@@ -221,22 +233,33 @@ class PvPMatch:
         return None
 
     def eligible_bowlers(self) -> list[tuple[int, dict[str, Any]]]:
-        """Bowlers in bowling XI with style > 20, excluding previous over if total_overs > 1."""
+        """In Draft Duel: ONLY bowlers or all-rounders at any slot 1..11 may bowl."""
         order = self.bowling_team().batting_order
         exclude = self.last_bowler_idx if self.total_overs > 1 else None
         out: list[tuple[int, dict[str, Any]]] = []
-        for idx, rec in enumerate(order):
-            if exclude is not None and idx == exclude:
-                continue
-            if get_player_suitable_styles(rec, min_rating=20.0):
-                out.append((idx, rec))
-        if not out:
+        if self.is_draft_duel:
             for idx, rec in enumerate(order):
-                if get_player_suitable_styles(rec, min_rating=1.0):
+                if exclude is not None and idx == exclude:
+                    continue
+                if _is_bowler_or_allrounder(rec):
                     out.append((idx, rec))
+            if not out and exclude is not None:
+                for idx, rec in enumerate(order):
+                    if _is_bowler_or_allrounder(rec):
+                        out.append((idx, rec))
+        else:
+            for idx, rec in enumerate(order):
+                if exclude is not None and idx == exclude:
+                    continue
+                if get_player_suitable_styles(rec, min_rating=20.0):
+                    out.append((idx, rec))
+            if not out:
+                for idx, rec in enumerate(order):
+                    if get_player_suitable_styles(rec, min_rating=1.0):
+                        out.append((idx, rec))
         if not out and order:
             out = [(max(0, len(order) - 1), order[-1])]
-        return out[:6]
+        return out[:11]
 
 
 class PvPManager:
@@ -328,6 +351,7 @@ class PvPManager:
         team_p2: TeamSpec,
         total_overs: int = 1,
         auto_accept_to_toss: bool = False,
+        is_draft_duel: bool = False,
     ) -> PvPMatch:
         match_ground = pick_random_match_ground(team_p1, team_p2)
         match = PvPMatch(
@@ -341,6 +365,7 @@ class PvPManager:
             team_p2=_team_spec_to_json(team_p2),
             phase="TOSS_CALL" if auto_accept_to_toss else "CHALLENGE",
             match_ground=match_ground,
+            is_draft_duel=is_draft_duel,
             total_overs=total_overs,
             last_commentary=(
                 "🪙 Draft complete! Tap Heads or Tails to call the Toss!"
@@ -751,34 +776,40 @@ class DraftManager:
         owner_username: str,
         chat_id: int,
         owned_cards: list[dict[str, Any]],
-        mode: str = "solo",
+        mode: str = "duel",
         duel_id: str | None = None,
         opponent_id: int | None = None,
         opponent_username: str | None = None,
+        excluded_names: set[str] | None = None,
         rng: random.Random | None = None,
     ) -> DraftSession:
-        """Initialize an 11-slot Blind Draft (requires >= MIN_DRAFT_CARDS owned cards)."""
+        """Initialize an 11-slot Blind Draft (deduplicated per player across formats)."""
         unique_cards: list[dict[str, str]] = []
-        seen: set[tuple[str, str]] = set()
+        seen_players: set[str] = set()
         for c in owned_cards:
             name = str(c.get("name", "")).strip()
             fmt = str(c.get("format", "")).strip().casefold()
             if not name or not fmt:
                 continue
-            key = (canonical_name_key(name), fmt)
-            if key not in seen:
-                seen.add(key)
+            pkey = canonical_name_key(name)
+            if pkey not in seen_players:
+                seen_players.add(pkey)
                 unique_cards.append({"name": name, "format": fmt})
 
         if len(unique_cards) < settings.min_draft_cards:
             raise PvPDraftError(
-                f"You need at least {settings.min_draft_cards} unique cards to enter Blind Draft "
+                f"You need at least {settings.min_draft_cards} unique players to enter Draft Duel "
                 f"(you currently own {len(unique_cards)})."
             )
 
         gen = rng or random.Random()
         gen.shuffle(unique_cards)
-        first_card = unique_cards.pop(0)
+        excl = excluded_names or set()
+        first_idx = next(
+            (i for i, c in enumerate(unique_cards) if canonical_name_key(c["name"]) not in excl),
+            0,
+        )
+        first_card = unique_cards.pop(first_idx)
         draft = DraftSession(
             draft_id=uuid.uuid4().hex[:10],
             owner_id=owner_id,
@@ -794,6 +825,32 @@ class DraftManager:
         )
         return await self.save_draft(draft)
 
+    async def _opponent_placed_keys(self, draft: DraftSession) -> set[str]:
+        """Return canonical player keys already locked into the opponent's draft slots."""
+        if not draft.duel_id:
+            return set()
+        pair = await self.find_duel_pair(draft.duel_id)
+        opp_keys: set[str] = set()
+        for other in pair:
+            if other.draft_id != draft.draft_id:
+                for placed in other.slots.values():
+                    if placed is not None and placed.get("name"):
+                        opp_keys.add(canonical_name_key(str(placed["name"])))
+        return opp_keys
+
+    @staticmethod
+    def _draw_non_conflicting(
+        pool: list[dict[str, str]],
+        excluded: set[str],
+        gen: random.Random,
+    ) -> dict[str, str] | None:
+        while pool:
+            idx = gen.randrange(len(pool))
+            candidate = pool.pop(idx)
+            if canonical_name_key(candidate["name"]) not in excluded:
+                return candidate
+        return None
+
     async def pick_slot(
         self,
         *,
@@ -802,7 +859,7 @@ class DraftManager:
         slot: str,
         rng: random.Random | None = None,
     ) -> DraftSession:
-        """Lock `current_card` into `slot` (must belong to `draft_owner_id`) and draw next card."""
+        """Lock `current_card` into `slot`, blocking any player already picked by opponent."""
         draft = await self.get_draft(draft_id)
         if draft is None:
             raise PvPDraftError("Draft session not found.")
@@ -813,11 +870,30 @@ class DraftManager:
         if slot not in DRAFT_SLOT_ORDER or draft.slots.get(slot) is not None:
             raise PvPDraftError("That draft slot is already filled or invalid.")
 
+        gen = rng or random.Random()
+        opp_keys = await self._opponent_placed_keys(draft)
+        current_key = canonical_name_key(draft.current_card["name"])
+
+        if current_key in opp_keys:
+            # Opponent already got this player! Do NOT allow setting them; skip to next unpicked card.
+            skipped_name = draft.current_card["name"]
+            next_card = self._draw_non_conflicting(draft.pool_remaining, opp_keys, gen)
+            if next_card is None:
+                raise PvPDraftError(
+                    f"Opponent already drafted {skipped_name}, and no non-overlapping cards remain in your deck!"
+                )
+            draft.current_card = next_card
+            saved = await self.save_draft(draft)
+            saved._skipped_conflict_name = skipped_name  # type: ignore[attr-defined]
+            return saved
+
         draft.slots[slot] = dict(draft.current_card)
-        if draft.empty_slots() and draft.pool_remaining:
-            gen = rng or random.Random()
-            idx = gen.randrange(len(draft.pool_remaining))
-            draft.current_card = draft.pool_remaining.pop(idx)
+        if draft.empty_slots():
+            draft.current_card = self._draw_non_conflicting(
+                draft.pool_remaining, opp_keys, gen
+            )
+            if draft.current_card is None:
+                draft.status = "completed"
         else:
             draft.current_card = None
             draft.status = "completed"
@@ -825,14 +901,26 @@ class DraftManager:
         return await self.save_draft(draft)
 
     async def autofill_remaining(self, draft_id: str) -> DraftSession:
-        """Auto-place remaining random slots (used if a 60s DraftDuel timer expires)."""
+        """Auto-place remaining empty slots on 60s expiry, never picking opponent's players."""
         draft = await self.get_draft(draft_id)
         if draft is None or draft.status != "drafting":
             raise PvPDraftError("Draft cannot be auto-filled.")
+        opp_keys = await self._opponent_placed_keys(draft)
+        gen = random.Random()
         for slot in draft.empty_slots():
-            if draft.current_card is not None:
-                draft.slots[slot] = dict(draft.current_card)
-                draft.current_card = draft.pool_remaining.pop(0) if draft.pool_remaining else None
+            while (
+                draft.current_card is not None
+                and canonical_name_key(draft.current_card["name"]) in opp_keys
+            ):
+                draft.current_card = self._draw_non_conflicting(
+                    draft.pool_remaining, opp_keys, gen
+                )
+            if draft.current_card is None:
+                break
+            draft.slots[slot] = dict(draft.current_card)
+            draft.current_card = self._draw_non_conflicting(
+                draft.pool_remaining, opp_keys, gen
+            )
         draft.current_card = None
         draft.status = "completed"
         return await self.save_draft(draft)

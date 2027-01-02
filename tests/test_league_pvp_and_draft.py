@@ -11,7 +11,8 @@ import pytest
 
 from config import Settings
 from handlers import CallbackDeduplicator
-from handlers.draft import draft_callback, draft_command, draftduel_command
+from handlers.draft import draft_callback, draftduel_command
+from handlers.admin import PUBLIC_BOT_COMMANDS
 from handlers.league import league_callback, league_command, tord_callback
 from handlers.pvp import pvp_callback, vs_command
 from handlers.start import (
@@ -152,8 +153,8 @@ async def _seed_standard_roster(ctx: SimpleNamespace) -> list[tuple[str, str]]:
         ("Opener Beta", "t20", 88, 20, 0, 0, 0),
         ("Anchor Gamma", "odi", 86, 25, 0, 0, 0),
         ("Keeper Delta", "t20", 82, 30, 0, 0, 88),
-        ("AllRound Pace1", "ipl", 78, 55, 76, 0, 0),
-        ("AllRound Spin1", "t20", 75, 50, 0, 74, 0),
+        ("AllRound Pace1", "ipl", 84, 65, 85, 0, 0),
+        ("AllRound Spin1", "t20", 82, 60, 0, 84, 0),
         ("Finisher Zeta", "ipl", 76, 65, 45, 0, 0),
         ("Pace Spearhead1", "odi", 35, 35, 92, 0, 0),
         ("Pace Spearhead2", "test", 30, 30, 90, 0, 0),
@@ -280,20 +281,20 @@ async def test_cricket_engine_impact_sub_chemistry_and_draft_penalties(tmp_path:
     chem = detect_team_chemistry(xi_records)
     assert any("Opening Tandem" in p for p in chem["perks"])
 
-    # Draft penalty test: non-keeper in WK + spin bowler placed in PACE slot!
-    # Cards list: Keeper Delta is WK, Spin Wizard1 is non-pace, Pace Spearhead1 is non-spin.
+    # Draft 7 batting + 2 Pace + 2 Spin slots test:
+    # Cards list: Opener Alpha is pure Batter, Spin Wizard1 is non-pace Bowler, Pace Spearhead1 is non-spin Bowler.
     slots = {
-        "1": {"name": cards[0][0], "format": cards[0][1]},
-        "2": {"name": cards[1][0], "format": cards[1][1]},
-        "3": {"name": cards[2][0], "format": cards[2][1]},
-        "4": {"name": cards[4][0], "format": cards[4][1]},
-        "5": {"name": cards[5][0], "format": cards[5][1]},
-        "6": {"name": cards[6][0], "format": cards[6][1]},
-        "7": {"name": cards[12][0], "format": cards[12][1]},
-        "8": {"name": cards[13][0], "format": cards[13][1]},
-        "WK": {"name": cards[0][0], "format": cards[0][1]},       # Opener Alpha has wk=0 (<50!)
-        "PACE": {"name": cards[9][0], "format": cards[9][1]},     # Spin Wizard1 has pace=0 -> penalized to 10!
-        "SPIN": {"name": cards[7][0], "format": cards[7][1]},     # Pace Spearhead1 has spin=0 -> penalized to 10!
+        "1": {"name": cards[0][0], "format": cards[0][1]},       # Opener Alpha (Batter)
+        "2": {"name": cards[1][0], "format": cards[1][1]},       # Opener Beta (Batter)
+        "3": {"name": cards[2][0], "format": cards[2][1]},       # Anchor Gamma (Batter)
+        "4": {"name": cards[4][0], "format": cards[4][1]},       # AllRound Pace1 (All-rounder)
+        "5": {"name": cards[5][0], "format": cards[5][1]},       # AllRound Spin1 (All-rounder)
+        "6": {"name": cards[6][0], "format": cards[6][1]},       # Finisher Zeta (Batter / minor bowl 45)
+        "7": {"name": cards[12][0], "format": cards[12][1]},     # Reserve One (All-rounder)
+        "PACE1": {"name": cards[9][0], "format": cards[9][1]},   # Spin Wizard1 in PACE1 -> penalized to 10!
+        "PACE2": {"name": cards[0][0], "format": cards[0][1]},   # Pure Batter mis-slotted in PACE2 -> blocked from bowling in DraftDuel!
+        "SPIN1": {"name": cards[7][0], "format": cards[7][1]},   # Pace Spearhead1 in SPIN1 -> penalized to 10!
+        "SPIN2": {"name": cards[10][0], "format": cards[10][1]}, # Spin Wizard2
     }
     team = draft_slots_to_team_spec(
         team_id="u_test",
@@ -304,14 +305,25 @@ async def test_cricket_engine_impact_sub_chemistry_and_draft_penalties(tmp_path:
         dataset_lookup=lookup,
         stadium_key="perth",
     )
-    assert team.wk_penalty is True
-    pace_placed = next(r for r in team.batting_order if r.get("_draft_slot") == "PACE")
-    spin_placed = next(r for r in team.batting_order if r.get("_draft_slot") == "SPIN")
+    pace_placed = next(r for r in team.batting_order if r.get("_draft_slot") == "PACE1")
+    spin_placed = next(r for r in team.batting_order if r.get("_draft_slot") == "SPIN1")
     assert pace_placed["_bowl_override_rating"] == 10.0
     assert spin_placed["_bowl_override_rating"] == 10.0
     assert len(team.batting_order) == 11
-    # Ensure tail 9..11 got 0.85x discounted slot-8 override
-    assert "_slot_bat_override" in team.batting_order[8]
+    # Ensure tail 8..11 got 0.85x discounted slot-8 override
+    assert "_slot_bat_override" in team.batting_order[7]
+
+    # Verify Draft Duel eligible_bowlers ONLY picks Bowlers/All-Rounders at ANY slot (excluding pure batters!)
+    pvp_mgr: PvPManager = ctx.bot_data["pvp_manager"]
+    dm_match = await pvp_mgr.create_challenge(
+        chat_id=-1, p1_id=1, p2_id=2, p1_username="a", p2_username="b",
+        team_p1=team, team_p2=team, is_draft_duel=True, auto_accept_to_toss=True,
+    )
+    dm_match.bowling_id = 1
+    eligible_names = {rec["name"] for _, rec in dm_match.eligible_bowlers()}
+    assert "Opener Alpha" not in eligible_names  # Pure Batter in PACE2 excluded!
+    assert "AllRound Pace1" in eligible_names    # All-rounder at slot 4 IS allowed!
+    assert "Spin Wizard2" in eligible_names      # Bowler at SPIN2 IS allowed!
 
     # Single ball privacy check: commentary must never contain numeric stat ratings
     out = resolve_delivery_outcome(
@@ -504,91 +516,131 @@ async def test_1v1_turn_based_pvp_super_over_secret_turns(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_blind_collection_draft_gauntlet_and_draftduel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_draftduel_unique_players_hidden_roles_2_pace_2_spin_and_no_solo_draft(
+    tmp_path: Path
 ) -> None:
+    # 1. Verify solo /draft command was removed from PUBLIC_BOT_COMMANDS
+    pub_cmds = {c.command for c in PUBLIC_BOT_COMMANDS}
+    assert "draft" not in pub_cmds
+    assert "draftduel" in pub_cmds
+
     ctx = _build_env(tmp_path)
-    cards = await _seed_standard_roster(ctx)
+    dm: DatasetManager = ctx.bot_data["dataset_manager"]
     col: CollectionManager = ctx.bot_data["collection_manager"]
     dm_mgr: DraftManager = ctx.bot_data["draft_manager"]
-    cur: CurrencyManager = ctx.bot_data["currency_manager"]
     ch: ClubhouseManager = ctx.bot_data["clubhouse_manager"]
 
+    # Seed 25 distinct players (including bowlers, all-rounders, and batters like MS Dhoni)
+    extra_cards: list[tuple[str, str]] = [("MS Dhoni", "ipl")]
+    await dm.add_player("ipl", _make_card("MS Dhoni", bat_top=88, pace=0, spin=0, wk=95))
+    await dm.add_player("odi", _make_card("MS Dhoni", bat_top=85, pace=0, spin=0, wk=95))
+    for i in range(1, 25):
+        nm = f"Duel Star {i:02d}"
+        fmt = ("odi", "test", "t20", "ipl")[i % 4]
+        is_p = 84 if i % 3 == 0 else 0
+        is_s = 82 if i % 3 == 1 else 0
+        await dm.add_player(fmt, _make_card(nm, bat_top=80, pace=is_p, spin=is_s, wk=0))
+        extra_cards.append((nm, fmt))
+
     u1 = SimpleNamespace(id=4001, username="drafter1", full_name="Drafter One", is_bot=False)
-    await ch.set_clubhouse_name(u1.id, "Draft Kings", username="drafter1")
-    # < 15 cards rejected!
-    for n, fmt in cards[:10]:
-        await col.grant_card(u1.id, n, fmt, username="drafter1")
-    chat = SimpleNamespace(id=-100888, type="supergroup")
-    low_msg = SimpleNamespace(reply_text=AsyncMock())
-    await draft_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=low_msg), ctx)
-    assert "at least 15" in low_msg.reply_text.call_args.args[0]
-
-    # Top up to all 16 unique cards
-    for n, fmt in cards[10:]:
-        await col.grant_card(u1.id, n, fmt, username="drafter1")
-
-    # Monkeypatch AI gauntlet simulation so deterministic 3/3 sweep awards +50 Counters!
-    from services import pvp_draft_manager as pd_mod
-
-    monkeypatch.setattr(
-        pd_mod,
-        "simulate_t20_match",
-        lambda u_spec, ai_spec, overs=20, seed=None: {
-            "winner_id": u_spec.team_id,
-            "summary_line": f"{u_spec.team_name} 185/4 vs {ai_spec.team_name} 160/8",
-        },
-    )
-
-    draft_msg = SimpleNamespace(reply_text=AsyncMock())
-    await draft_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=draft_msg), ctx)
-    markup = draft_msg.reply_text.call_args.kwargs["reply_markup"]
-    # Initially 11 empty slot buttons
-    assert sum(len(row) for row in markup.inline_keyboard) == 11
-
-    # Another user cannot tap someone else's draft slot button!
-    intruder = SimpleNamespace(id=4999, username="intruder", full_name="Intruder")
-    first_cb = markup.inline_keyboard[0][0].callback_data
-    q_int = SimpleNamespace(id="drft-int", data=first_cb, from_user=intruder, answer=AsyncMock(), edit_message_text=AsyncMock())
-    await draft_callback(SimpleNamespace(callback_query=q_int), ctx)
-    assert q_int.answer.call_args.kwargs["show_alert"] is True
-
-    # Owner completes all 11 picks -> dynamic buttons shrink to 0 -> Gauntlet runs -> +50 Counters!
-    last_edit_text = ""
-    for step in range(11):
-        cb = markup.inline_keyboard[0][0].callback_data
-        q = SimpleNamespace(id=f"dr-{step}", data=cb, from_user=u1, answer=AsyncMock(), edit_message_text=AsyncMock())
-        await draft_callback(SimpleNamespace(callback_query=q), ctx)
-        last_edit_text = q.edit_message_text.call_args.args[0]
-        markup = q.edit_message_text.call_args.kwargs.get("reply_markup")
-    assert markup is None
-    assert "GAUNTLET SWEPT (3/3)! +50 Counters" in last_edit_text
-    assert await cur.get_balance(u1.id) == 50
-
-    # /draftduel parallel boards -> finishing both spawns a live PvP TOSS_CALL!
     u2 = SimpleNamespace(id=4002, username="drafter2", full_name="Drafter Two", is_bot=False)
-    for n, fmt in cards:
+    await ch.set_clubhouse_name(u1.id, "Draft Kings", username="drafter1")
+    chat = SimpleNamespace(id=-100888, type="supergroup")
+
+    # < 15 cards rejected!
+    for n, fmt in extra_cards[:10]:
+        await col.grant_card(u1.id, n, fmt, username="drafter1")
+    for n, fmt in extra_cards:
         await col.grant_card(u2.id, n, fmt, username="drafter2")
-    duel_msg = SimpleNamespace(
+    ctx.args = []
+    low_msg = SimpleNamespace(
         reply_text=AsyncMock(),
         reply_to_message=SimpleNamespace(from_user=u2),
         entities=(),
     )
-    ctx.args = []
+    await draftduel_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=low_msg), ctx)
+    assert "at least 15" in low_msg.reply_text.call_args.args[0]
+
+    # Top up u1 with all 25 unique players (giving MS Dhoni ODI to u1 and MS Dhoni IPL to u2!)
+    for n, fmt in extra_cards[10:]:
+        await col.grant_card(u1.id, n, fmt, username="drafter1")
+    await col.grant_card(u1.id, "MS Dhoni", "odi", username="drafter1")
+
+    duel_msg = SimpleNamespace(
+        reply_text=AsyncMock(return_value=SimpleNamespace(message_id=501)),
+        reply_to_message=SimpleNamespace(from_user=u2),
+        entities=(),
+    )
     await draftduel_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=duel_msg), ctx)
     assert duel_msg.reply_text.call_count == 2
+
+    txt1 = duel_msg.reply_text.call_args_list[0].args[0]
     m1_markup = duel_msg.reply_text.call_args_list[0].kwargs["reply_markup"]
     m2_markup = duel_msg.reply_text.call_args_list[1].kwargs["reply_markup"]
 
-    for idx, (owner_obj, mk) in enumerate([(u1, m1_markup), (u2, m2_markup)]):
-        curr_mk = mk
-        for step in range(11):
+    # Check 7 Batting + 2 Pace + 2 Spin slots (no WK!), AND zero roles/positions exposed!
+    btn_texts = [b.text for row in m1_markup.inline_keyboard for b in row]
+    assert len(btn_texts) == 11
+    assert "⚡ Pace 1" in btn_texts and "⚡ Pace 2" in btn_texts
+    assert "🌀 Spin 1" in btn_texts and "🌀 Spin 2" in btn_texts
+    assert not any("WK" in t for t in btn_texts)
+    assert "Role" not in txt1 and "All-rounder" not in txt1 and "Bats:" not in txt1 and "Bowls:" not in txt1
+
+    # Another user cannot tap someone else's board button!
+    intruder = SimpleNamespace(id=4999, username="intruder", full_name="Intruder")
+    q_int = SimpleNamespace(id="drft-int", data=m1_markup.inline_keyboard[0][0].callback_data, from_user=intruder, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await draft_callback(SimpleNamespace(callback_query=q_int), ctx)
+    assert q_int.answer.call_args.kwargs["show_alert"] is True
+
+    # Test opponent duplicate player block: force u1's draft to place MS Dhoni (ODI), then force u2's current_card = MS Dhoni (IPL)!
+    d1_id = m1_markup.inline_keyboard[0][0].callback_data.split(":")[1]
+    d2_id = m2_markup.inline_keyboard[0][0].callback_data.split(":")[1]
+    d1_obj = await dm_mgr.get_draft(d1_id)
+    d2_obj = await dm_mgr.get_draft(d2_id)
+    d1_obj.current_card = {"name": "MS Dhoni", "format": "odi"}
+    d1_obj.pool_remaining = [c for c in d1_obj.pool_remaining if c["name"] != "MS Dhoni"]
+    d2_obj.current_card = {"name": "MS Dhoni", "format": "ipl"}
+    d2_obj.pool_remaining = [c for c in d2_obj.pool_remaining if c["name"] != "MS Dhoni"]
+    await dm_mgr.save_draft(d1_obj)
+    await dm_mgr.save_draft(d2_obj)
+
+    # u1 locks MS Dhoni into No. 1
+    q_u1_dhoni = SimpleNamespace(
+        id="u1-dhoni", data=f"drft:{d1_id}:1", from_user=u1,
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await draft_callback(SimpleNamespace(callback_query=q_u1_dhoni), ctx)
+    m1_markup = q_u1_dhoni.edit_message_text.call_args.kwargs["reply_markup"]
+
+    # Now u2 tries to lock MS Dhoni (IPL) into No. 1 -> BLOCKED & auto-skipped!
+    q_u2_dhoni = SimpleNamespace(
+        id="u2-dhoni", data=f"drft:{d2_id}:1", from_user=u2,
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await draft_callback(SimpleNamespace(callback_query=q_u2_dhoni), ctx)
+    assert "Opponent already got MS Dhoni" in q_u2_dhoni.answer.call_args.args[0]
+    m2_markup = q_u2_dhoni.edit_message_text.call_args.kwargs["reply_markup"]
+    # Slot 1 on u2's board MUST still be empty ("No. 1" button still present!)
+    assert any(b.callback_data == f"drft:{d2_id}:1" for row in m2_markup.inline_keyboard for b in row)
+
+    # Finish drafting both players cleanly -> launches 1v1 Draft Duel PvP Toss!
+    for idx, (owner_obj, curr_mk) in enumerate([(u1, m1_markup), (u2, m2_markup)]):
+        step = 0
+        while curr_mk is not None:
+            step += 1
+            assert step < 30
             cb = curr_mk.inline_keyboard[0][0].callback_data
             q = SimpleNamespace(id=f"dd-{idx}-{step}", data=cb, from_user=owner_obj, answer=AsyncMock(), edit_message_text=AsyncMock())
             await draft_callback(SimpleNamespace(callback_query=q), ctx)
             curr_mk = q.edit_message_text.call_args.kwargs.get("reply_markup")
 
-    # Both finished -> launched 1v1 PvP match in chat with Toss button!
+    # Verify NO player name is shared between d1 and d2's final 11-slot boards!
+    final_d1 = await dm_mgr.get_draft(d1_id)
+    final_d2 = await dm_mgr.get_draft(d2_id)
+    names1 = {c["name"] for c in final_d1.slots.values() if c}
+    names2 = {c["name"] for c in final_d2.slots.values() if c}
+    assert names1.isdisjoint(names2)
+
     assert ctx.bot.send_message.called
     pvp_post = ctx.bot.send_message.call_args.kwargs["text"]
     assert "1v1 SUPER OVER CLASH" in pvp_post

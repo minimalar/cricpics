@@ -19,6 +19,7 @@ from services.clubhouse_manager import (
     STADIUM_CARDS,
     get_stadium_meta,
 )
+from services.role_detection import analyze_player
 from utils.validators import canonical_name_key
 
 if TYPE_CHECKING:
@@ -243,73 +244,66 @@ def draft_slots_to_team_spec(
     dataset_lookup: dict[tuple[str, str], dict[str, Any]],
     stadium_key: str = DEFAULT_STADIUM_KEY,
 ) -> TeamSpec:
-    """Convert 11 Blind Draft slots (1..8, WK, PACE, SPIN) into a simulation TeamSpec."""
+    """Convert 11 Blind Draft slots (1..7, PACE1, PACE2, SPIN1, SPIN2) into a TeamSpec."""
     batting_order: list[dict[str, Any]] = []
-    for pos in range(1, 9):
+    for pos in range(1, 8):
         ref = slots[str(pos)]
         rec = copy.deepcopy(
             dataset_lookup[(canonical_name_key(ref["name"]), str(ref["format"]).casefold())]
         )
         rec["format"] = str(ref["format"]).casefold()
         rec["_draft_slot"] = str(pos)
+        rec["_detected_role"] = analyze_player(rec).role
         batting_order.append(rec)
 
     specialists: list[tuple[str, dict[str, Any]]] = []
-    wk_penalty = False
+    for slot_key in ("PACE1", "PACE2"):
+        ref = slots[slot_key]
+        rec = copy.deepcopy(
+            dataset_lookup[(canonical_name_key(ref["name"]), str(ref["format"]).casefold())]
+        )
+        rec["format"] = str(ref["format"]).casefold()
+        rec["_draft_slot"] = slot_key
+        rec["_detected_role"] = analyze_player(rec).role
+        pace_styles = ((rec.get("bowling") or {}).get("styles")) or {}
+        best_pace_style = max(PACE_STYLES, key=lambda s: float(pace_styles.get(s, 0)))
+        best_pace_val = float(pace_styles.get(best_pace_style, 0))
+        if best_pace_val < 40.0:
+            rec["_bowl_override_style"] = "medium"
+            rec["_bowl_override_rating"] = 10.0
+            rec["_bowl_allowed_styles"] = ["medium"]
+        else:
+            rec["_bowl_override_style"] = best_pace_style
+            rec["_bowl_override_rating"] = best_pace_val
+            rec["_bowl_allowed_styles"] = [
+                s for s in PACE_STYLES if float(pace_styles.get(s, 0)) >= 20.0
+            ] or [best_pace_style]
+        specialists.append((slot_key, rec))
 
-    wk_ref = slots["WK"]
-    wk_rec = copy.deepcopy(
-        dataset_lookup[(canonical_name_key(wk_ref["name"]), str(wk_ref["format"]).casefold())]
-    )
-    wk_rec["format"] = str(wk_ref["format"]).casefold()
-    wk_rec["_draft_slot"] = "WK"
-    if float(wk_rec.get("wicketkeeping", 0)) < 50.0:
-        wk_penalty = True
-    specialists.append(("WK", wk_rec))
+    for slot_key in ("SPIN1", "SPIN2"):
+        ref = slots[slot_key]
+        rec = copy.deepcopy(
+            dataset_lookup[(canonical_name_key(ref["name"]), str(ref["format"]).casefold())]
+        )
+        rec["format"] = str(ref["format"]).casefold()
+        rec["_draft_slot"] = slot_key
+        rec["_detected_role"] = analyze_player(rec).role
+        spin_styles = ((rec.get("bowling") or {}).get("styles")) or {}
+        best_spin_style = max(SPIN_STYLES, key=lambda s: float(spin_styles.get(s, 0)))
+        best_spin_val = float(spin_styles.get(best_spin_style, 0))
+        if best_spin_val < 40.0:
+            rec["_bowl_override_style"] = "off-spin"
+            rec["_bowl_override_rating"] = 10.0
+            rec["_bowl_allowed_styles"] = ["off-spin"]
+        else:
+            rec["_bowl_override_style"] = best_spin_style
+            rec["_bowl_override_rating"] = best_spin_val
+            rec["_bowl_allowed_styles"] = [
+                s for s in SPIN_STYLES if float(spin_styles.get(s, 0)) >= 20.0
+            ] or [best_spin_style]
+        specialists.append((slot_key, rec))
 
-    pace_ref = slots["PACE"]
-    pace_rec = copy.deepcopy(
-        dataset_lookup[(canonical_name_key(pace_ref["name"]), str(pace_ref["format"]).casefold())]
-    )
-    pace_rec["format"] = str(pace_ref["format"]).casefold()
-    pace_rec["_draft_slot"] = "PACE"
-    pace_styles = ((pace_rec.get("bowling") or {}).get("styles")) or {}
-    best_pace_style = max(PACE_STYLES, key=lambda s: float(pace_styles.get(s, 0)))
-    best_pace_val = float(pace_styles.get(best_pace_style, 0))
-    if best_pace_val < 40.0:
-        pace_rec["_bowl_override_style"] = "medium"
-        pace_rec["_bowl_override_rating"] = 10.0
-        pace_rec["_bowl_allowed_styles"] = ["medium"]
-    else:
-        pace_rec["_bowl_override_style"] = best_pace_style
-        pace_rec["_bowl_override_rating"] = best_pace_val
-        pace_rec["_bowl_allowed_styles"] = [
-            s for s in PACE_STYLES if float(pace_styles.get(s, 0)) >= 20.0
-        ] or [best_pace_style]
-    specialists.append(("PACE", pace_rec))
-
-    spin_ref = slots["SPIN"]
-    spin_rec = copy.deepcopy(
-        dataset_lookup[(canonical_name_key(spin_ref["name"]), str(spin_ref["format"]).casefold())]
-    )
-    spin_rec["format"] = str(spin_ref["format"]).casefold()
-    spin_rec["_draft_slot"] = "SPIN"
-    spin_styles = ((spin_rec.get("bowling") or {}).get("styles")) or {}
-    best_spin_style = max(SPIN_STYLES, key=lambda s: float(spin_styles.get(s, 0)))
-    best_spin_val = float(spin_styles.get(best_spin_style, 0))
-    if best_spin_val < 40.0:
-        spin_rec["_bowl_override_style"] = "off-spin"
-        spin_rec["_bowl_override_rating"] = 10.0
-        spin_rec["_bowl_allowed_styles"] = ["off-spin"]
-    else:
-        spin_rec["_bowl_override_style"] = best_spin_style
-        spin_rec["_bowl_override_rating"] = best_spin_val
-        spin_rec["_bowl_allowed_styles"] = [
-            s for s in SPIN_STYLES if float(spin_styles.get(s, 0)) >= 20.0
-        ] or [best_spin_style]
-    specialists.append(("SPIN", spin_rec))
-
-    # Order 9-11 by their hidden slot-8 batting rating descending; discount at 85%.
+    # Order batting 8-11 by hidden slot-8 batting rating descending; discount at 85%.
     specialists.sort(
         key=lambda item: float((item[1].get("batting_positions") or {}).get("8", 0)),
         reverse=True,
@@ -330,7 +324,7 @@ def draft_slots_to_team_spec(
         stadium_key=get_stadium_meta(stadium_key)["key"],
         batting_order=batting_order,
         impact_player=None,
-        wk_penalty=wk_penalty,
+        wk_penalty=False,
         chemistry_perks=chem["perks"],
         chemistry_mods=chem["mods"],
     )

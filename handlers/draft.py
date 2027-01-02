@@ -1,4 +1,4 @@
-"""Handlers for Blind Collection Draft (`/draft`, `/showdown`) and 1v1 `/draftduel`."""
+"""Handlers for 1v1 Blind Collection Draft Duel (`/draftduel @opponent`)."""
 
 from __future__ import annotations
 
@@ -13,12 +13,11 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from config import FORMAT_LABELS, settings
+from config import FORMAT_LABELS
 from handlers import (
     get_callback_dedup,
     get_clubhouse_manager,
     get_collection_manager,
-    get_currency_manager,
     get_dataset_manager,
     get_draft_manager,
     get_pvp_manager,
@@ -26,37 +25,22 @@ from handlers import (
 from handlers.pvp import render_pvp_message, resolve_opponent_user
 from services.cricket_engine import draft_slots_to_team_spec
 from services.pvp_draft_manager import DRAFT_SLOT_ORDER, DraftSession, PvPDraftError
-from services.role_detection import analyze_player
 from utils.validators import canonical_name_key
 
 logger = logging.getLogger(__name__)
 
+_SLOT_DISPLAY_LABELS: dict[str, str] = {
+    "PACE1": "⚡ Pace 1",
+    "PACE2": "⚡ Pace 2",
+    "SPIN1": "🌀 Spin 1",
+    "SPIN2": "🌀 Spin 2",
+}
 
-async def _describe_drawn_card_no_stats(
-    context: ContextTypes.DEFAULT_TYPE, card: dict[str, str]
-) -> str:
-    """Format drawn card header cleanly without exposing 0-100 ratings."""
-    dm = get_dataset_manager(context)
-    cfg = settings
-    rec = await dm.get_player(card["format"], card["name"])
+
+def _describe_drawn_card_blind(card: dict[str, str]) -> str:
+    """Display ONLY Name and Format during Blind Draft (no role, positions, or stats)."""
     fmt_label = FORMAT_LABELS.get(card["format"], card["format"].upper())
-    if rec is None:
-        return f"🃏 <b>{html.escape(card['name'])}</b> ({fmt_label})"
-    analysis = analyze_player(rec, cfg.thresholds)
-    pos_txt = (
-        ", ".join(f"No.{p}" for p in analysis.suitable_batting_positions)
-        if analysis.suitable_batting_positions
-        else "Tail"
-    )
-    bowl_txt = (
-        " | ".join(analysis.suitable_bowling_styles)
-        if analysis.suitable_bowling_styles
-        else "Non-bowler"
-    )
-    return (
-        f"🃏 <b>{html.escape(card['name'])}</b> ({fmt_label}) — <i>{html.escape(analysis.role)}</i>\n"
-        f"   Bats: {pos_txt} • Bowls: {html.escape(bowl_txt)}"
-    )
+    return f"🃏 <b>{html.escape(card['name'])}</b> ({fmt_label})"
 
 
 def _format_draft_board(
@@ -64,13 +48,8 @@ def _format_draft_board(
     *,
     current_card_desc: str | None = None,
 ) -> str:
-    title = (
-        "⚔️ <b>1v1 BLIND DRAFT DUEL</b>"
-        if draft.mode == "duel"
-        else "🎴 <b>BLIND COLLECTION DRAFT</b>"
-    )
     lines = [
-        f"{title} — <b>{html.escape(draft.owner_username)}</b> ({draft.filled_count()}/11)",
+        f"⚔️ <b>1v1 BLIND DRAFT DUEL</b> — <b>{html.escape(draft.owner_username)}</b> ({draft.filled_count()}/11)",
         "",
     ]
     if current_card_desc and draft.status == "drafting":
@@ -78,13 +57,9 @@ def _format_draft_board(
         lines.append(current_card_desc)
         lines.append("")
 
-    lines.append("<b>Draft Board (11 Slots):</b>")
+    lines.append("<b>Draft Board (11 Slots • 7 Batting + 2 Pace + 2 Spin):</b>")
     for slot in DRAFT_SLOT_ORDER:
-        label = (
-            "🧤 WK"
-            if slot == "WK"
-            else ("⚡ Pace" if slot == "PACE" else ("🌀 Spin" if slot == "SPIN" else slot))
-        )
+        label = _SLOT_DISPLAY_LABELS.get(slot, slot)
         placed = draft.slots.get(slot)
         if placed is not None:
             fmt_label = FORMAT_LABELS.get(placed["format"], placed["format"].upper())
@@ -95,7 +70,7 @@ def _format_draft_board(
 
     if draft.status == "drafting":
         lines.append("")
-        lines.append("<i>Tap an empty slot button below to lock this card!</i>")
+        lines.append("<i>Tap an empty slot button below to lock this card! Players taken by opponent cannot be picked.</i>")
     return "\n".join(lines)
 
 
@@ -106,11 +81,7 @@ def _draft_slot_keyboard(draft: DraftSession) -> InlineKeyboardMarkup | None:
     rows: list[list[InlineKeyboardButton]] = []
     row: list[InlineKeyboardButton] = []
     for slot in empty:
-        btn_txt = (
-            "🧤 WK"
-            if slot == "WK"
-            else ("⚡ Pace" if slot == "PACE" else ("🌀 Spin" if slot == "SPIN" else f"No. {slot}"))
-        )
+        btn_txt = _SLOT_DISPLAY_LABELS.get(slot, f"No. {slot}")
         row.append(InlineKeyboardButton(btn_txt, callback_data=f"drft:{draft.draft_id}:{slot}"))
         if len(row) == 4:
             rows.append(row)
@@ -174,7 +145,6 @@ async def _maybe_launch_duel_pvp(
         username=d1.owner_username,
         slots={k: v for k, v in d1.slots.items() if v is not None},
         dataset_lookup=lookup,
-        stadium_key=prof1.home_stadium if prof1 else "wankhede",
     )
     spec2 = draft_slots_to_team_spec(
         team_id=f"u_{d2.owner_id}",
@@ -183,7 +153,6 @@ async def _maybe_launch_duel_pvp(
         username=d2.owner_username,
         slots={k: v for k, v in d2.slots.items() if v is not None},
         dataset_lookup=lookup,
-        stadium_key=prof2.home_stadium if prof2 else "wankhede",
     )
 
     d1.status = "rewarded"
@@ -202,6 +171,7 @@ async def _maybe_launch_duel_pvp(
         team_p2=spec2,
         total_overs=1,
         auto_accept_to_toss=True,
+        is_draft_duel=True,
     )
     text, markup = render_pvp_message(match)
     sent = await context.bot.send_message(
@@ -214,46 +184,6 @@ async def _maybe_launch_duel_pvp(
     match.message_id = int(sent_id) if isinstance(sent_id, int) else None
     await pvp_mgr.save_match(match)
     return True
-
-
-async def draft_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Start a Solo Blind Collection Draft (`/draft` or `/showdown`) + 3-AI Gauntlet."""
-    message = update.effective_message
-    user = update.effective_user
-    chat = update.effective_chat
-    if message is None or user is None or chat is None:
-        return
-
-    col = get_collection_manager(context)
-    dm = get_draft_manager(context)
-    owned = await col.get_user_cards(user.id)
-    uname = f"@{user.username}" if user.username else user.full_name
-
-    try:
-        draft = await dm.start_draft(
-            owner_id=user.id,
-            owner_username=uname,
-            chat_id=chat.id,
-            owned_cards=owned,
-            mode="solo",
-        )
-    except PvPDraftError as exc:
-        await message.reply_text(f"❌ {exc}")
-        return
-
-    desc = (
-        await _describe_drawn_card_no_stats(context, draft.current_card)
-        if draft.current_card
-        else None
-    )
-    sent = await message.reply_text(
-        _format_draft_board(draft, current_card_desc=desc),
-        parse_mode=ParseMode.HTML,
-        reply_markup=_draft_slot_keyboard(draft),
-    )
-    sent_id = getattr(sent, "message_id", None)
-    draft.message_id = int(sent_id) if isinstance(sent_id, int) else None
-    await dm.save_draft(draft)
 
 
 async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -296,6 +226,11 @@ async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             opponent_id=opp_id,
             opponent_username=opp_label,
         )
+        initial_excl = (
+            {canonical_name_key(d1.current_card["name"])}
+            if d1.current_card
+            else set()
+        )
         d2 = await dm.start_draft(
             owner_id=opp_id,
             owner_username=opp_label,
@@ -305,17 +240,14 @@ async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             duel_id=duel_id,
             opponent_id=user.id,
             opponent_username=p1_label,
+            excluded_names=initial_excl,
         )
     except PvPDraftError as exc:
         await message.reply_text(f"❌ {exc}")
         return
 
     for d in (d1, d2):
-        desc = (
-            await _describe_drawn_card_no_stats(context, d.current_card)
-            if d.current_card
-            else None
-        )
+        desc = _describe_drawn_card_blind(d.current_card) if d.current_card else None
         sent = await message.reply_text(
             _format_draft_board(d, current_card_desc=desc),
             parse_mode=ParseMode.HTML,
@@ -325,7 +257,7 @@ async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         d.message_id = int(sent_id) if isinstance(sent_id, int) else None
         await dm.save_draft(d)
 
-    if context.job_queue is not None:
+    if getattr(context, "job_queue", None) is not None:
         context.job_queue.run_once(
             _duel_timeout_job,
             when=60,
@@ -335,7 +267,7 @@ async def draftduel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle `drft:<draft_id>:<slot>` single-message Blind Draft placements."""
+    """Handle `drft:<draft_id>:<slot>` single-message Blind Draft Duel placements."""
     query = update.callback_query
     if query is None or not query.data:
         return
@@ -363,8 +295,9 @@ async def draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer(str(exc)[:180], show_alert=True)
         return
 
+    skipped_name = getattr(draft, "_skipped_conflict_name", None)
     if draft.status == "drafting" and draft.current_card is not None:
-        desc = await _describe_drawn_card_no_stats(context, draft.current_card)
+        desc = _describe_drawn_card_blind(draft.current_card)
         try:
             await query.edit_message_text(
                 _format_draft_board(draft, current_card_desc=desc),
@@ -373,51 +306,16 @@ async def draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
         except BadRequest:
             pass
-        await query.answer(f"Locked into {slot}!")
-        return
-
-    # Draft complete!
-    if draft.mode == "solo":
-        cm = get_clubhouse_manager(context)
-        ds = get_dataset_manager(context)
-        cur = get_currency_manager(context)
-        prof = await cm.get_profile(draft.owner_id)
-        team_name = (
-            prof.clubhouse_name
-            if prof and prof.clubhouse_name
-            else f"{draft.owner_username}'s Draft XI"
-        )
-        stadium = prof.home_stadium if prof else "wankhede"
-        res = await dm_mgr.run_solo_gauntlet(
-            draft_id=draft.draft_id,
-            team_name=team_name,
-            stadium_key=stadium,
-            dataset_manager=ds,
-            currency_manager=cur,
-        )
-        board = _format_draft_board(draft)
-        extra = [
-            "",
-            "⚔️ <b>SOLO DRAFT GAUNTLET (3 ESCALATING AI CLUBS)</b>",
-            *res["rounds"],
-            "",
-            (
-                f"🏆 <b>GAUNTLET SWEPT (3/3)! +{res['reward']} Counters 💮</b> credited! "
-                f"(Balance: {res['new_balance']} 💮)"
-                if res["swept"]
-                else f"📊 Finished <b>{res['wins']}/3</b> wins — sweep all 3 to win {settings.draft_gauntlet_counters} Counters!"
-            ),
-        ]
-        try:
-            await query.edit_message_text(
-                board + "\n" + "\n".join(extra), parse_mode=ParseMode.HTML
+        if skipped_name:
+            await query.answer(
+                f"⚡ Opponent already got {skipped_name}! Drew your next card.",
+                show_alert=True,
             )
-        except BadRequest:
-            pass
-        await query.answer("Draft Complete!")
+        else:
+            await query.answer(f"Locked into {_SLOT_DISPLAY_LABELS.get(slot, slot)}!")
         return
 
-    # Duel half complete!
+    # Draft Duel board complete!
     try:
         await query.edit_message_text(
             _format_draft_board(draft)
