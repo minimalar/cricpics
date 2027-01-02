@@ -110,8 +110,31 @@ class MatchedCard:
 class SearchResolution:
     """Resolved outcome when a 1-hour search finishes."""
 
-    outcome: str  # "not_found" | "single" | "choose_two"
+    outcome: str  # "not_found" | "single" | "choose_two" | "duel"
     cards: list[MatchedCard] = field(default_factory=list)
+
+
+DUEL_DELIVERIES: tuple[str, ...] = ("Yorker", "Bouncer", "Slower Ball")
+DUEL_SHOTS: tuple[str, ...] = ("Lofted Drive", "Defend", "Sweep")
+_SHOT_BEATS_DELIVERY: dict[str, str] = {
+    "Lofted Drive": "Yorker",
+    "Defend": "Bouncer",
+    "Sweep": "Slower Ball",
+}
+DUEL_CLUES: tuple[dict[str, Any], ...] = (
+    {
+        "cue": "Seam upright — Yorker or Bouncer incoming!",
+        "candidates": ("Yorker", "Bouncer"),
+    },
+    {
+        "cue": "Wrist roll — Slower Ball or Yorker incoming!",
+        "candidates": ("Slower Ball", "Yorker"),
+    },
+    {
+        "cue": "Shoulder dip — Bouncer or Slower Ball incoming!",
+        "candidates": ("Bouncer", "Slower Ball"),
+    },
+)
 
 
 @dataclass
@@ -125,13 +148,26 @@ class PendingSearch:
     username: str | None
     role_filter: str
     reply_to_message_id: int | None
-    status: str  # "pending" | "processing" | "awaiting_choice" | "completed" | "not_found"
+    status: str  # "pending" | "processing" | "awaiting_choice" | "awaiting_duel" | "completed" | "not_found"
     outcome: str | None
     offered_cards: list[dict[str, Any]]
     chosen_index: int | None
     created_at: datetime
     complete_at: datetime
+    duel_state: dict[str, Any] | None = None
     completed_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class DuelTurnOutcome:
+    """Result of playing one ball in a 3-Ball Over `/search` duel."""
+
+    status: str  # "in_progress" | "signed_100" | "signed_50" | "missed_50" | "lost" | "not_found" | "not_owner" | "already_finished" | "stale_round" | "invalid"
+    search: PendingSearch | None = None
+    duel_state: dict[str, Any] | None = None
+    card: MatchedCard | None = None
+    signed: bool = False
+    last_ball: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +230,7 @@ def find_matching_cards(
 
 def _row_to_pending_search(row: tuple[Any, ...]) -> PendingSearch:
     offered = list(row[9]) if isinstance(row[9], list) else []
+    duel_state = copy.deepcopy(row[14]) if isinstance(row[14], dict) else None
     return PendingSearch(
         search_id=str(row[0]),
         chat_id=int(row[1]),
@@ -209,31 +246,34 @@ def _row_to_pending_search(row: tuple[Any, ...]) -> PendingSearch:
         created_at=row[11],
         complete_at=row[12],
         completed_at=row[13],
+        duel_state=duel_state,
     )
 
 
 _SEARCH_SELECT_COLS = """
     search_id, chat_id, user_id, user_mention, username,
     role_filter, reply_to_message_id, status, outcome,
-    offered_cards, chosen_index, created_at, complete_at, completed_at
+    offered_cards, chosen_index, created_at, complete_at, completed_at, duel_state
 """
 
 
 class SearchManager:
-    """Manages 1-hour `/search` jobs, randomized outcomes, and 2-card atomic selection."""
+    """Manages 1-hour `/search` jobs, randomized outcomes, 2-card pick, and 3-ball duel."""
 
     def __init__(
         self,
         *,
         duration_seconds: int = 3600,
-        not_found_probability: float = 0.25,
-        choose_two_probability: float = 0.30,
+        not_found_probability: float = 0.20,
+        choose_two_probability: float = 0.25,
+        duel_probability: float = 0.25,
         db: PostgresDatabase | None = None,
     ) -> None:
         self.db = db
         self.duration_seconds = max(0, int(duration_seconds))
         self.not_found_probability = max(0.0, min(1.0, float(not_found_probability)))
         self.choose_two_probability = max(0.0, min(1.0, float(choose_two_probability)))
+        self.duel_probability = max(0.0, min(1.0, float(duel_probability)))
         self._searches: dict[str, PendingSearch] = {}
         self._lock = asyncio.Lock()
 
@@ -405,7 +445,7 @@ class SearchManager:
                         WHERE p.search_id = due.search_id
                         RETURNING p.search_id, p.chat_id, p.user_id, p.user_mention, p.username,
                                   p.role_filter, p.reply_to_message_id, p.status, p.outcome,
-                                  p.offered_cards, p.chosen_index, p.created_at, p.complete_at, p.completed_at
+                                  p.offered_cards, p.chosen_index, p.created_at, p.complete_at, p.completed_at, p.duel_state
                         """,
                         (limit,),
                     )
@@ -445,6 +485,7 @@ class SearchManager:
         outcome: str,
         offered_cards: list[dict[str, Any]],
         chosen_index: int | None,
+        duel_state: dict[str, Any] | None,
     ) -> PendingSearch | None:
         assert self.db is not None
         try:
@@ -457,6 +498,7 @@ class SearchManager:
                             outcome = %s,
                             offered_cards = %s,
                             chosen_index = %s,
+                            duel_state = %s,
                             completed_at = NOW()
                         WHERE search_id = %s
                         RETURNING {_SEARCH_SELECT_COLS}
@@ -466,6 +508,7 @@ class SearchManager:
                             outcome,
                             Jsonb(offered_cards),
                             chosen_index,
+                            Jsonb(duel_state) if duel_state is not None else None,
                             search_id,
                         ),
                     )
@@ -483,9 +526,11 @@ class SearchManager:
         outcome: str,
         offered_cards: list[dict[str, Any]] | None = None,
         chosen_index: int | None = None,
+        duel_state: dict[str, Any] | None = None,
     ) -> PendingSearch | None:
-        """Persist finalized outcome state (`not_found`, `completed`, or `awaiting_choice`)."""
+        """Persist finalized outcome (`not_found`, `completed`, `awaiting_choice`, or `awaiting_duel`)."""
         cards_payload = copy.deepcopy(offered_cards) if offered_cards else []
+        duel_payload = copy.deepcopy(duel_state) if duel_state is not None else None
         if self.db is not None:
             return await asyncio.to_thread(
                 self._pg_finalize_search,
@@ -494,6 +539,7 @@ class SearchManager:
                 outcome=outcome,
                 offered_cards=cards_payload,
                 chosen_index=chosen_index,
+                duel_state=duel_payload,
             )
 
         async with self._lock:
@@ -504,6 +550,7 @@ class SearchManager:
             item.outcome = outcome
             item.offered_cards = cards_payload
             item.chosen_index = chosen_index
+            item.duel_state = duel_payload
             item.completed_at = datetime.now(timezone.utc)
             return copy.deepcopy(item)
 
@@ -591,6 +638,215 @@ class SearchManager:
                 status="claimed", search=copy.deepcopy(item), chosen_card=chosen_card
             )
 
+    def create_initial_duel_state(
+        self, card: MatchedCard, *, rng: random.Random | None = None
+    ) -> dict[str, Any]:
+        """Build the initial 3-Ball Over duel state for a surfaced player card."""
+        rand = rng or random
+        return {
+            "card": card.to_dict(),
+            "round": 0,
+            "wins": 0,
+            "clue_idx": rand.randrange(len(DUEL_CLUES)),
+            "history": [],
+            "result_status": None,
+        }
+
+    def _apply_duel_ball(
+        self,
+        state: dict[str, Any],
+        round_idx: int,
+        shot_idx: int,
+        rand: random.Random | Any,
+    ) -> tuple[str, dict[str, Any], bool, dict[str, Any], str]:
+        clue_idx = int(state.get("clue_idx", 0)) % len(DUEL_CLUES)
+        candidates = DUEL_CLUES[clue_idx]["candidates"]
+        delivery = str(rand.choice(candidates))
+        shot = DUEL_SHOTS[shot_idx]
+        won_ball = _SHOT_BEATS_DELIVERY.get(shot) == delivery
+
+        history = list(state.get("history", []))
+        ball_entry = {
+            "ball": round_idx + 1,
+            "delivery": delivery,
+            "shot": shot,
+            "won": won_ball,
+        }
+        history.append(ball_entry)
+        wins = int(state.get("wins", 0)) + (1 if won_ball else 0)
+        next_round = round_idx + 1
+
+        new_state = {
+            **state,
+            "round": next_round,
+            "wins": wins,
+            "history": history,
+            "clue_idx": rand.randrange(len(DUEL_CLUES)),
+        }
+
+        if next_round < 3:
+            new_state["result_status"] = None
+            return "in_progress", new_state, False, ball_entry, "awaiting_duel"
+
+        signed = False
+        if wins >= 3:
+            result_status = "signed_100"
+            signed = True
+            db_status = "completed"
+        elif wins == 2:
+            if rand.random() < 0.50:
+                result_status = "signed_50"
+                signed = True
+                db_status = "completed"
+            else:
+                result_status = "missed_50"
+                signed = False
+                db_status = "not_found"
+        else:
+            result_status = "lost"
+            signed = False
+            db_status = "not_found"
+
+        new_state["result_status"] = result_status
+        return result_status, new_state, signed, ball_entry, db_status
+
+    def _pg_play_duel_ball(
+        self,
+        search_id: str,
+        user_id: int,
+        round_idx: int,
+        shot_idx: int,
+        rand: random.Random | Any,
+    ) -> DuelTurnOutcome:
+        assert self.db is not None
+        try:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        SELECT {_SEARCH_SELECT_COLS}
+                        FROM pending_searches
+                        WHERE search_id = %s
+                        FOR UPDATE
+                        """,
+                        (search_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return DuelTurnOutcome(status="not_found")
+
+                    search = _row_to_pending_search(row)
+                    if search.user_id != user_id:
+                        conn.rollback()
+                        return DuelTurnOutcome(status="not_owner", search=search)
+                    if search.status != "awaiting_duel" or not isinstance(search.duel_state, dict):
+                        conn.rollback()
+                        return DuelTurnOutcome(status="already_finished", search=search)
+
+                    current_round = int(search.duel_state.get("round", 0))
+                    if current_round != round_idx:
+                        conn.rollback()
+                        return DuelTurnOutcome(
+                            status="stale_round",
+                            search=search,
+                            duel_state=copy.deepcopy(search.duel_state),
+                        )
+                    if not (0 <= shot_idx < len(DUEL_SHOTS)):
+                        conn.rollback()
+                        return DuelTurnOutcome(status="invalid", search=search)
+
+                    result_status, new_state, signed, ball_entry, db_status = self._apply_duel_ball(
+                        search.duel_state, round_idx, shot_idx, rand
+                    )
+                    cur.execute(
+                        f"""
+                        UPDATE pending_searches
+                        SET status = %s,
+                            duel_state = %s,
+                            chosen_index = %s,
+                            completed_at = CASE WHEN %s = 'awaiting_duel' THEN completed_at ELSE NOW() END
+                        WHERE search_id = %s AND status = 'awaiting_duel'
+                        RETURNING {_SEARCH_SELECT_COLS}
+                        """,
+                        (
+                            db_status,
+                            Jsonb(new_state),
+                            0 if signed else None,
+                            db_status,
+                            search_id,
+                        ),
+                    )
+                    updated_row = cur.fetchone()
+                conn.commit()
+            if updated_row is None:
+                return DuelTurnOutcome(status="already_finished", search=search)
+            updated = _row_to_pending_search(updated_row)
+            card = MatchedCard.from_dict(new_state["card"])
+            return DuelTurnOutcome(
+                status=result_status,
+                search=updated,
+                duel_state=new_state,
+                card=card,
+                signed=signed,
+                last_ball=ball_entry,
+            )
+        except psycopg.Error as exc:
+            raise SearchStorageError(f"Failed advancing search duel: {exc}") from exc
+
+    async def play_duel_ball(
+        self,
+        search_id: str,
+        user_id: int,
+        round_idx: int,
+        shot_idx: int,
+        *,
+        rng: random.Random | None = None,
+    ) -> DuelTurnOutcome:
+        """Advance one ball of a 3-Ball Over duel atomically inside its locked record."""
+        rand = rng or random
+        if self.db is not None:
+            return await asyncio.to_thread(
+                self._pg_play_duel_ball, search_id, user_id, round_idx, shot_idx, rand
+            )
+
+        async with self._lock:
+            item = self._searches.get(search_id)
+            if item is None:
+                return DuelTurnOutcome(status="not_found")
+            snapshot = copy.deepcopy(item)
+            if item.user_id != user_id:
+                return DuelTurnOutcome(status="not_owner", search=snapshot)
+            if item.status != "awaiting_duel" or not isinstance(item.duel_state, dict):
+                return DuelTurnOutcome(status="already_finished", search=snapshot)
+            current_round = int(item.duel_state.get("round", 0))
+            if current_round != round_idx:
+                return DuelTurnOutcome(
+                    status="stale_round",
+                    search=snapshot,
+                    duel_state=copy.deepcopy(item.duel_state),
+                )
+            if not (0 <= shot_idx < len(DUEL_SHOTS)):
+                return DuelTurnOutcome(status="invalid", search=snapshot)
+
+            result_status, new_state, signed, ball_entry, db_status = self._apply_duel_ball(
+                item.duel_state, round_idx, shot_idx, rand
+            )
+            item.status = db_status
+            item.duel_state = new_state
+            if db_status != "awaiting_duel":
+                item.completed_at = datetime.now(timezone.utc)
+                item.chosen_index = 0 if signed else None
+            card = MatchedCard.from_dict(new_state["card"])
+            return DuelTurnOutcome(
+                status=result_status,
+                search=copy.deepcopy(item),
+                duel_state=copy.deepcopy(new_state),
+                card=card,
+                signed=signed,
+                last_ball=ball_entry,
+            )
+
     def resolve_outcome(
         self,
         datasets: dict[str, list[dict[str, Any]]],
@@ -599,20 +855,19 @@ class SearchManager:
         thresholds: ThresholdConfig | None = None,
         rng: random.Random | None = None,
     ) -> SearchResolution:
-        """Pick randomized search outcome (`not_found`, `single`, or `choose_two`)."""
+        """Pick randomized outcome (`not_found`, `choose_two`, `duel`, or `single`)."""
         matches = find_matching_cards(datasets, role_filter, thresholds=thresholds)
         if not matches:
             return SearchResolution(outcome="not_found", cards=[])
 
         rand = rng or random
         roll = rand.random()
-        if roll < self.not_found_probability:
+        cutoff = self.not_found_probability
+        if roll < cutoff:
             return SearchResolution(outcome="not_found", cards=[])
 
-        if len(matches) >= 2 and roll < (
-            self.not_found_probability + self.choose_two_probability
-        ):
-            # Prefer choosing 2 distinct players if available; fall back to any 2 distinct cards.
+        cutoff += self.choose_two_probability
+        if len(matches) >= 2 and roll < cutoff:
             first = rand.choice(matches)
             first_key = canonical_name_key(str(first.player_record.get("name", "")))
             other_players = [
@@ -624,5 +879,19 @@ class SearchManager:
             second = rand.choice(pool) if pool else None
             if second is not None:
                 return SearchResolution(outcome="choose_two", cards=[first, second])
+
+        cutoff += self.duel_probability
+        if roll < cutoff:
+            def _peak_rating(rec: dict[str, Any]) -> float:
+                bats = rec.get("batting_positions", {})
+                bowls = rec.get("bowling", {}).get("styles", {}) if isinstance(rec.get("bowling"), dict) else {}
+                mb = max((float(v) for v in bats.values()), default=0.0) if isinstance(bats, dict) else 0.0
+                mw = max((float(v) for v in bowls.values()), default=0.0) if isinstance(bowls, dict) else 0.0
+                wk = float(rec.get("wicketkeeping", 0))
+                return max(mb, mw, wk)
+
+            ranked = sorted(matches, key=lambda c: _peak_rating(c.player_record), reverse=True)
+            top_pool = ranked[: max(1, (len(ranked) + 1) // 2)]
+            return SearchResolution(outcome="duel", cards=[rand.choice(top_pool)])
 
         return SearchResolution(outcome="single", cards=[rand.choice(matches)])

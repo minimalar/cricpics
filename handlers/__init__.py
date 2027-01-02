@@ -13,9 +13,11 @@ from telegram.ext import ContextTypes
 from config import Settings, settings
 from services.admin_manager import AdminManager
 from services.collection_manager import CollectionManager
+from services.currency_manager import CurrencyManager
 from services.database import PostgresDatabase
 from services.dataset_manager import DatasetManager
 from services.github_upload import GitHubUploader
+from services.market_manager import MarketManager
 from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
 
@@ -201,4 +203,28 @@ def get_search_manager(context: ContextTypes.DEFAULT_TYPE) -> SearchManager:
         )
         manager.ensure_initialized()
         context.bot_data["search_manager"] = manager
+    return manager
+
+
+def get_currency_manager(context: ContextTypes.DEFAULT_TYPE) -> CurrencyManager:
+    """Retrieve shared `CurrencyManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("currency_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["currency_manager"] = manager
+    return manager
+
+
+def get_market_manager(context: ContextTypes.DEFAULT_TYPE) -> MarketManager:
+    """Retrieve shared `MarketManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("market_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = MarketManager(market_file=cfg.market_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["market_manager"] = manager
     return manager

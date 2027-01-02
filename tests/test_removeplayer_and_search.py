@@ -17,8 +17,14 @@ from handlers.search import (
     process_due_searches,
     search_choice_callback,
     search_command,
+    search_duel_callback,
 )
-from main import BOT_COMMANDS, build_application
+from main import (
+    ADMIN_ONLY_BOT_COMMANDS,
+    BOT_COMMANDS,
+    OWNER_ONLY_BOT_COMMANDS,
+    build_application,
+)
 from services.admin_manager import AdminManager
 from services.collection_manager import CollectionManager
 from services.dataset_manager import DatasetManager, PlayerNotFoundError
@@ -108,7 +114,7 @@ def _build_ctx(tmp_path: Path, *, search_duration_seconds: int = 0):
 
 
 @pytest.mark.asyncio
-async def test_dataset_remove_player_and_inspect_spoiler(tmp_path: Path) -> None:
+async def test_dataset_remove_player_and_inspect_no_spoiler(tmp_path: Path) -> None:
     ctx = _build_ctx(tmp_path)
     dm: DatasetManager = ctx.bot_data["dataset_manager"]
 
@@ -126,7 +132,7 @@ async def test_dataset_remove_player_and_inspect_spoiler(tmp_path: Path) -> None
 
     await send_inspect_card(ctx.bot, 123, kohli, "test", ctx)
     ctx.bot.send_photo.assert_awaited_once()
-    assert ctx.bot.send_photo.call_args.kwargs.get("has_spoiler") is True
+    assert not ctx.bot.send_photo.call_args.kwargs.get("has_spoiler")
 
 
 @pytest.mark.asyncio
@@ -276,6 +282,7 @@ async def test_search_outcomes_not_found_single_and_choose_two(tmp_path: Path) -
         duration_seconds=0,
         not_found_probability=0.0,
         choose_two_probability=0.0,
+        duel_probability=0.0,
     )
     ctx.bot_data["search_manager"] = sm_single
     ctx.args = ["batter"]
@@ -333,16 +340,168 @@ async def test_search_outcomes_not_found_single_and_choose_two(tmp_path: Path) -
     assert sum(c["count"] for c in await cm.get_user_cards(user.id)) == after_count
 
 
+class _ControlledDuelRng:
+    """Deterministic stub implementing randrange/choice/random for 3-ball duel tests."""
+
+    def __init__(self, *, deliveries: list[str], sign_roll: float = 0.25) -> None:
+        self._deliveries = iter(deliveries)
+        self._sign_roll = sign_roll
+
+    def randrange(self, _stop: int) -> int:
+        return 0  # Always picks clue 0 ("Yorker" vs "Bouncer")
+
+    def choice(self, seq):
+        items = list(seq)
+        # Used when choosing from candidate pool or deliveries
+        if items and isinstance(items[0], str) and items[0] in {"Yorker", "Bouncer", "Slower Ball"}:
+            return next(self._deliveries)
+        return items[0]
+
+    def random(self) -> float:
+        return self._sign_roll
+
+
+@pytest.mark.asyncio
+async def test_search_duel_three_ball_over_all_twists(tmp_path: Path) -> None:
+    ctx = _build_ctx(tmp_path, search_duration_seconds=0)
+    dm: DatasetManager = ctx.bot_data["dataset_manager"]
+    cm: CollectionManager = ctx.bot_data["collection_manager"]
+
+    await dm.add_player("odi", _make_record("Virat Kohli", bat3=95))
+    user = SimpleNamespace(id=111, username="seeker", first_name="Seeker")
+    other = SimpleNamespace(id=222, username="thief", first_name="Thief")
+    chat = SimpleNamespace(id=-10055)
+
+    # 1. 3/3 wins -> 100% card sign inside ONE edited photo message!
+    ctx.bot_data["search_manager"] = SearchManager(
+        duration_seconds=0,
+        not_found_probability=0.0,
+        choose_two_probability=0.0,
+        duel_probability=1.0,
+    )
+    ctx.args = ["batter"]
+    start_msg = SimpleNamespace(chat_id=chat.id, message_id=10, reply_text=AsyncMock())
+    await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=start_msg), ctx)
+    rng_3_0 = _ControlledDuelRng(deliveries=["Yorker", "Yorker", "Yorker"])
+    assert await process_due_searches(ctx, rng=rng_3_0) == 1
+    ctx.bot.send_photo.assert_awaited_once()
+    ctx.bot.send_message.assert_not_called()
+    assert ctx.bot.send_photo.call_args.kwargs.get("has_spoiler") is True
+
+    duel_msg = SimpleNamespace(chat_id=chat.id, message_id=77, photo=[1])
+    markup = ctx.bot.send_photo.call_args.kwargs["reply_markup"]
+    loft_0 = markup.inline_keyboard[0][0].callback_data  # shot 0 = Lofted Drive beats Yorker
+
+    # Wrong user blocked
+    thief_q = SimpleNamespace(
+        id="d-thief",
+        data=loft_0,
+        from_user=other,
+        message=duel_msg,
+        answer=AsyncMock(),
+        edit_message_caption=AsyncMock(),
+    )
+    await search_duel_callback(SimpleNamespace(callback_query=thief_q), ctx, rng=rng_3_0)
+    assert thief_q.answer.call_args.kwargs.get("show_alert") is True
+
+    # Play Balls 1, 2, 3 via single-message edit_message_caption
+    for b_idx in range(3):
+        cb_data = loft_0 if b_idx == 0 else markup.inline_keyboard[0][0].callback_data
+        q = SimpleNamespace(
+            id=f"d3-{b_idx}",
+            data=cb_data,
+            from_user=user,
+            message=duel_msg,
+            answer=AsyncMock(),
+            edit_message_caption=AsyncMock(),
+        )
+        await search_duel_callback(SimpleNamespace(callback_query=q), ctx, rng=rng_3_0)
+        q.edit_message_caption.assert_awaited_once()
+        if b_idx < 2:
+            markup = q.edit_message_caption.call_args.kwargs["reply_markup"]
+        else:
+            assert q.edit_message_caption.call_args.kwargs["reply_markup"] is None
+            assert "3/3 CLEAN SWEEP" in q.edit_message_caption.call_args.kwargs["caption"]
+
+    assert len(await cm.get_user_cards(user.id)) == 1
+    ctx.bot.send_photo.assert_awaited_once()  # No second photo ever sent!
+
+    # 2. 2/3 wins with winning 50% roll -> signed; 2/3 with losing 50% roll -> missed!
+    for idx, sign_roll, expect_won in ((1, 0.25, True), (2, 0.85, False)):
+        ctx.bot.send_photo.reset_mock()
+        ctx.args = ["batter"]
+        await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=start_msg), ctx)
+        rng_case = _ControlledDuelRng(
+            deliveries=["Yorker", "Yorker", "Bouncer"],  # Lofted Drive wins first 2, loses 3rd
+            sign_roll=sign_roll,
+        )
+        assert await process_due_searches(ctx, rng=rng_case) == 1
+        search_id = ctx.bot.send_photo.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
+        before_total = sum(c["count"] for c in await cm.get_user_cards(user.id))
+        last_caption = ""
+        for b_idx in range(3):
+            q = SimpleNamespace(
+                id=f"d2-{idx}-{b_idx}",
+                data=f"sduel:{search_id}:{b_idx}:0",
+                from_user=user,
+                message=duel_msg,
+                answer=AsyncMock(),
+                edit_message_caption=AsyncMock(),
+            )
+            await search_duel_callback(SimpleNamespace(callback_query=q), ctx, rng=rng_case)
+            last_caption = q.edit_message_caption.call_args.kwargs["caption"]
+        after_total = sum(c["count"] for c in await cm.get_user_cards(user.id))
+        assert (after_total > before_total) is expect_won
+        if expect_won:
+            assert "50% Signing Roll Won" in last_caption
+        else:
+            assert "50% Signing Roll Missed" in last_caption
+
+    # 3. 1/3 wins (loss) -> player gets nothing
+    ctx.bot.send_photo.reset_mock()
+    ctx.args = ["batter"]
+    await search_command(SimpleNamespace(effective_user=user, effective_chat=chat, effective_message=start_msg), ctx)
+    rng_loss = _ControlledDuelRng(deliveries=["Yorker", "Bouncer", "Bouncer"])
+    assert await process_due_searches(ctx, rng=rng_loss) == 1
+    search_id = ctx.bot.send_photo.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
+    before_total = sum(c["count"] for c in await cm.get_user_cards(user.id))
+    last_caption = ""
+    for b_idx in range(3):
+        q = SimpleNamespace(
+            id=f"dl-{b_idx}",
+            data=f"sduel:{search_id}:{b_idx}:0",
+            from_user=user,
+            message=duel_msg,
+            answer=AsyncMock(),
+            edit_message_caption=AsyncMock(),
+        )
+        await search_duel_callback(SimpleNamespace(callback_query=q), ctx, rng=rng_loss)
+        last_caption = q.edit_message_caption.call_args.kwargs["caption"]
+    assert sum(c["count"] for c in await cm.get_user_cards(user.id)) == before_total
+    assert "Duel Lost (1/3)" in last_caption
+
+
 def test_bot_commands_and_build_application_registers_new_commands(tmp_path: Path) -> None:
-    cmd_names = {c.command for c in BOT_COMMANDS}
-    assert {"removeplayer", "search", "flex", "mycards", "addplayer"}.issubset(cmd_names)
+    public_names = {c.command for c in BOT_COMMANDS}
+    admin_names = {c.command for c in ADMIN_ONLY_BOT_COMMANDS}
+    owner_names = {c.command for c in OWNER_ONLY_BOT_COMMANDS}
+
+    assert {"start", "flex", "mycards", "search", "market", "bal", "win", "players"}.issubset(public_names)
+    # Admin & owner commands MUST stay hidden from public BOT_COMMANDS!
+    assert public_names.isdisjoint(admin_names | owner_names)
+    assert {"cben", "addplayer", "editplayer", "removeplayer", "inspect", "givecard", "testspawn", "admins"}.issubset(admin_names)
+    assert {"addcash", "promote", "demote"}.issubset(owner_names)
 
     cfg = Settings(
         telegram_bot_token="123456:TESTTOKEN",
         owner_id=7074080974,
         admins_file=tmp_path / "admins.json",
         user_cards_file=tmp_path / "user_cards.json",
+        user_balances_file=tmp_path / "user_balances.json",
+        market_file=tmp_path / "daily_market.json",
         datasets_dir=tmp_path,
     )
     app = build_application(cfg, serverless=True)
     assert "search_manager" in app.bot_data
+    assert "currency_manager" in app.bot_data
+    assert "market_manager" in app.bot_data

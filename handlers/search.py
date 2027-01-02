@@ -30,6 +30,8 @@ from services.database import PostgresDatabase
 from services.dataset_manager import DatasetError, DatasetManager
 from services.role_detection import analyze_player
 from services.search_manager import (
+    DUEL_CLUES,
+    DUEL_SHOTS,
     SEARCH_ROLE_LABELS,
     MatchedCard,
     PendingSearch,
@@ -326,6 +328,196 @@ def _resolve_runtime_deps(
     return cfg, dm, cm, sm
 
 
+def build_search_duel_keyboard(
+    search_id: str, round_idx: int
+) -> InlineKeyboardMarkup:
+    """Build inline batting-shot buttons (`Lofted Drive`, `Defend`, `Sweep`) for 3-Ball Over duel."""
+    icons = ("🏏", "🛡", "🧹")
+    buttons = [
+        InlineKeyboardButton(
+            text=f"{icons[idx]} {shot}",
+            callback_data=f"sduel:{search_id}:{round_idx}:{idx}",
+        )
+        for idx, shot in enumerate(DUEL_SHOTS)
+    ]
+    return InlineKeyboardMarkup([buttons])
+
+
+def _render_duel_text(
+    mention: str,
+    card: MatchedCard,
+    duel_state: dict[str, Any],
+    *,
+    role_filter: str,
+    cfg: Settings,
+    copies_count: int | None = None,
+) -> str:
+    """Format single-message 3-Ball Over duel commentary, scorecard, and outcome."""
+    p_name = str(card.player_record.get("name", "Player")).strip()
+    fmt_label = FORMAT_LABELS.get(card.format, card.format.upper())
+    role_label = SEARCH_ROLE_LABELS.get(role_filter, role_filter.title())
+    analysis = analyze_player(card.player_record, thresholds=cfg.thresholds)
+
+    round_num = int(duel_state.get("round", 0))
+    wins = int(duel_state.get("wins", 0))
+    history: list[dict[str, Any]] = list(duel_state.get("history", []))
+    result_status = duel_state.get("result_status")
+
+    lines = [
+        f"🏏 <b>3-Ball Over Duel!</b> ({mention})",
+        f"<b>Search ({html.escape(role_label)}):</b> <b>{html.escape(card.role_label)}</b>",
+    ]
+
+    if result_status is not None or round_num >= 3:
+        lines.append(
+            f"<b>Player:</b> {html.escape(p_name)} (<b>{html.escape(fmt_label)}</b>)"
+        )
+
+    lines.append("")
+    if history:
+        for entry in history:
+            b_num = int(entry.get("ball", 1))
+            delivery = html.escape(str(entry.get("delivery", "")))
+            shot = html.escape(str(entry.get("shot", "")))
+            mark = "✅ Won!" if entry.get("won") else "❌ Missed!"
+            lines.append(f"<b>Ball {b_num}:</b> {delivery} vs {shot} → {mark}")
+        lines.append("")
+
+    if round_num < 3 and result_status is None:
+        clue_idx = int(duel_state.get("clue_idx", 0)) % len(DUEL_CLUES)
+        clue_text = html.escape(str(DUEL_CLUES[clue_idx]["cue"]))
+        lines.extend(
+            [
+                f"🎯 <b>Facing Ball {round_num + 1}/3</b> | <b>Wins:</b> {wins}/3",
+                f"👀 <i>{clue_text}</i>",
+                "<i>Win 3/3 = 100% sign • 2/3 = 50% sign • &lt;2 = Walk away</i>",
+                "",
+                "Choose your shot below:",
+            ]
+        )
+        return "\n".join(lines)
+
+    copies = f" (×{copies_count})" if copies_count and copies_count > 1 else ""
+    pos_text = (
+        ", ".join(f"No. {p}" for p in analysis.suitable_batting_positions)
+        if analysis.suitable_batting_positions
+        else "Lower order"
+    )
+    bowl_text = (
+        ", ".join(analysis.suitable_bowling_styles)
+        if analysis.suitable_bowling_styles
+        else ""
+    )
+
+    if result_status == "signed_100":
+        lines.extend(
+            [
+                f"🎉 <b>3/3 CLEAN SWEEP! (100% Sign)</b>",
+                f"Signed <b>{html.escape(p_name)}</b> (<b>{html.escape(fmt_label)}</b>){copies}!",
+                f"<b>Role:</b> {html.escape(analysis.role)} | <b>Bat:</b> {html.escape(pos_text)}",
+            ]
+        )
+        if bowl_text:
+            lines.append(f"<b>Bowl:</b> {html.escape(bowl_text)}")
+        lines.append(f"View with <code>/flex {html.escape(p_name)}</code> or <code>/mycards</code>.")
+    elif result_status == "signed_50":
+        lines.extend(
+            [
+                f"🎉 <b>2/3 IMPRESSED! (50% Signing Roll Won!)</b>",
+                f"Signed <b>{html.escape(p_name)}</b> (<b>{html.escape(fmt_label)}</b>){copies}!",
+                f"<b>Role:</b> {html.escape(analysis.role)} | <b>Bat:</b> {html.escape(pos_text)}",
+            ]
+        )
+        if bowl_text:
+            lines.append(f"<b>Bowl:</b> {html.escape(bowl_text)}")
+        lines.append(f"View with <code>/flex {html.escape(p_name)}</code> or <code>/mycards</code>.")
+    elif result_status == "missed_50":
+        lines.extend(
+            [
+                "💔 <b>So Close! 2/3 Won — 50% Signing Roll Missed</b>",
+                f"<b>{html.escape(p_name)}</b> wasn't convinced this time.",
+                "Build up your form and try <code>/search</code> again!",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"❌ <b>Duel Lost ({wins}/3)</b>",
+                f"<b>{html.escape(p_name)}</b> wasn't impressed and walked away — you earn nothing.",
+                "Build up your form and try <code>/search</code> again!",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+async def _send_duel_message(
+    bot: Bot,
+    *,
+    chat_id: int,
+    card: MatchedCard,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+    reply_to_message_id: int | None = None,
+) -> None:
+    """Send initial duel photo (`has_spoiler=True`) or text fallback for single-message edits."""
+    image_url = str(card.player_record.get("image", "")).strip()
+    if _is_valid_http_url(image_url):
+        try:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=image_url,
+                caption=text,
+                parse_mode=ParseMode.HTML,
+                has_spoiler=True,
+                reply_markup=reply_markup,
+                reply_to_message_id=reply_to_message_id,
+            )
+            return
+        except BadRequest as exc:
+            if reply_to_message_id is not None and "reply" in str(exc).casefold():
+                try:
+                    await bot.send_photo(
+                        chat_id=chat_id,
+                        photo=image_url,
+                        caption=text,
+                        parse_mode=ParseMode.HTML,
+                        has_spoiler=True,
+                        reply_markup=reply_markup,
+                    )
+                    return
+                except TelegramError:
+                    pass
+        except TelegramError:
+            pass
+
+        image_bytes = await _fetch_image_bytes(image_url)
+        if image_bytes:
+            try:
+                bio = io.BytesIO(image_bytes)
+                bio.name = f"duel_{card.format}.png"
+                await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=bio,
+                    caption=text,
+                    parse_mode=ParseMode.HTML,
+                    has_spoiler=True,
+                    reply_markup=reply_markup,
+                    reply_to_message_id=reply_to_message_id,
+                )
+                return
+            except TelegramError:
+                pass
+
+    await _send_reply_safe(
+        bot,
+        chat_id=chat_id,
+        text=text,
+        reply_markup=reply_markup,
+        reply_to_message_id=reply_to_message_id,
+    )
+
+
 async def process_due_searches(
     app_or_ctx: Any,
     *,
@@ -401,6 +593,32 @@ async def process_due_searches(
                     card=card,
                     header_html=header,
                     cfg=cfg,
+                    reply_to_message_id=job.reply_to_message_id,
+                )
+            elif resolution.outcome == "duel":
+                card = resolution.cards[0]
+                duel_state = sm.create_initial_duel_state(card, rng=rng)
+                await sm.finalize_search(
+                    job.search_id,
+                    status="awaiting_duel",
+                    outcome="duel",
+                    offered_cards=[card.to_dict()],
+                    chosen_index=None,
+                    duel_state=duel_state,
+                )
+                duel_text = _render_duel_text(
+                    mention,
+                    card,
+                    duel_state,
+                    role_filter=job.role_filter,
+                    cfg=cfg,
+                )
+                await _send_duel_message(
+                    bot,
+                    chat_id=job.chat_id,
+                    card=card,
+                    text=duel_text,
+                    reply_markup=build_search_duel_keyboard(job.search_id, 0),
                     reply_to_message_id=job.reply_to_message_id,
                 )
             else:
@@ -542,3 +760,129 @@ async def search_choice_callback(
     except BadRequest:
         pass
     await query.answer(f"Claimed {player_name} ({fmt_label})!")
+
+
+async def search_duel_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    rng: random.Random | None = None,
+) -> None:
+    """Handle `sduel:<search_id>:<round_idx>:<shot_idx>` turns inside a single edited message."""
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+
+    dedup = get_callback_dedup(context)
+    if not await dedup.register_query_id(query.id):
+        await query.answer()
+        return
+
+    clicker = query.from_user
+    if clicker is None:
+        await query.answer()
+        return
+
+    parts = query.data.split(":", 3)
+    if len(parts) != 4 or not parts[2].isdigit() or not parts[3].isdigit():
+        await query.answer("Invalid duel move.", show_alert=True)
+        return
+
+    _, search_id, r_str, s_str = parts
+    round_idx = int(r_str)
+    shot_idx = int(s_str)
+
+    cfg = get_settings(context)
+    search_manager = get_search_manager(context)
+    collection_manager = get_collection_manager(context)
+
+    try:
+        outcome = await search_manager.play_duel_ball(
+            search_id, clicker.id, round_idx, shot_idx, rng=rng
+        )
+    except SearchStorageError as exc:
+        logger.error("Failed advancing search duel %s: %s", search_id, exc)
+        await query.answer("Unable to process duel ball right now.", show_alert=True)
+        return
+
+    if outcome.status in {"not_found", "invalid"}:
+        await query.answer("This duel is no longer available.", show_alert=True)
+        return
+    if outcome.status == "not_owner":
+        await query.answer(
+            "🔒 Only the user who started this search can play the duel!",
+            show_alert=True,
+        )
+        return
+    if outcome.status == "already_finished":
+        await query.answer("This duel has already finished!", show_alert=True)
+        return
+    if outcome.status == "stale_round":
+        await query.answer("This ball was already played!", show_alert=True)
+        return
+
+    assert outcome.search is not None and outcome.duel_state is not None and outcome.card is not None
+    card = outcome.card
+    p_name = str(card.player_record.get("name", "Player")).strip()
+
+    copies_count: int | None = None
+    if outcome.signed:
+        try:
+            grant = await collection_manager.grant_card(
+                clicker.id,
+                p_name,
+                card.format,
+                username=clicker.username,
+                source="search_duel",
+            )
+            copies_count = grant.count
+        except CollectionError as exc:
+            logger.error("Failed saving duel card '%s': %s", p_name, exc)
+            await query.answer("Database error while signing card.", show_alert=True)
+            return
+
+    rendered = _render_duel_text(
+        _user_mention_html(clicker),
+        card,
+        outcome.duel_state,
+        role_filter=outcome.search.role_filter,
+        cfg=cfg,
+        copies_count=copies_count,
+    )
+    next_round = int(outcome.duel_state.get("round", 3))
+    next_markup = (
+        build_search_duel_keyboard(search_id, next_round)
+        if outcome.status == "in_progress"
+        else None
+    )
+
+    has_photo = bool(getattr(query.message, "photo", None)) if query.message else False
+    try:
+        if has_photo:
+            await query.edit_message_caption(
+                caption=rendered,
+                parse_mode=ParseMode.HTML,
+                reply_markup=next_markup,
+            )
+        else:
+            await query.edit_message_text(
+                text=rendered,
+                parse_mode=ParseMode.HTML,
+                reply_markup=next_markup,
+            )
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).casefold():
+            logger.warning("Failed editing duel message: %s", exc)
+
+    last_ball = outcome.last_ball or {}
+    if outcome.status == "in_progress":
+        ball_toast = (
+            f"Ball {last_ball.get('ball')}: ✅ Won! ({last_ball.get('delivery')})"
+            if last_ball.get("won")
+            else f"Ball {last_ball.get('ball')}: ❌ Bowled by {last_ball.get('delivery')}!"
+        )
+        await query.answer(ball_toast)
+    elif outcome.signed:
+        await query.answer(f"🎉 Signed {p_name}!")
+    else:
+        await query.answer("Duel ended — no card signed.")

@@ -96,15 +96,42 @@ CREATE TABLE IF NOT EXISTS pending_searches (
     status VARCHAR(24) NOT NULL DEFAULT 'pending',
     outcome VARCHAR(24),
     offered_cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+    duel_state JSONB,
     chosen_index INTEGER,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     complete_at TIMESTAMPTZ NOT NULL,
     completed_at TIMESTAMPTZ
 );
+ALTER TABLE pending_searches
+    ADD COLUMN IF NOT EXISTS duel_state JSONB;
 CREATE INDEX IF NOT EXISTS idx_pending_searches_due
     ON pending_searches (status, complete_at);
 CREATE INDEX IF NOT EXISTS idx_pending_searches_user
     ON pending_searches (user_id, status);
+
+CREATE TABLE IF NOT EXISTS user_balances (
+    user_id BIGINT PRIMARY KEY,
+    username VARCHAR(120),
+    balance BIGINT NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS daily_market (
+    market_date DATE PRIMARY KEY,
+    items JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS market_purchases (
+    user_id BIGINT NOT NULL,
+    market_date DATE NOT NULL,
+    slot_index INTEGER NOT NULL,
+    player_name VARCHAR(120) NOT NULL,
+    format VARCHAR(16) NOT NULL,
+    price BIGINT NOT NULL,
+    purchased_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, market_date, slot_index)
+);
 """
 
 

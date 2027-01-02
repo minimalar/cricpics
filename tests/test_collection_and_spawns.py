@@ -146,7 +146,7 @@ async def test_flex_enforces_per_format_ownership_and_mycards_works(tmp_path: Pa
     assert "don't own" in denied_msg.reply_text.call_args.args[0]
     ctx.bot.send_photo.assert_not_called()
 
-    # Grant ONLY ODI to owner_user -> /flex Virat Kohli shows ODI directly (with spoiler)
+    # Grant ONLY ODI to owner_user -> /flex Virat Kohli shows ODI directly (WITHOUT spoiler)
     await cm.grant_card(owner_user.id, "Virat Kohli", "odi")
     one_msg = SimpleNamespace(chat_id=1, message_id=2, reply_text=AsyncMock())
     await flex_command(
@@ -155,7 +155,7 @@ async def test_flex_enforces_per_format_ownership_and_mycards_works(tmp_path: Pa
     )
     ctx.bot.send_photo.assert_awaited_once()
     assert "FORMAT:</b> ODI" in ctx.bot.send_photo.call_args.kwargs["caption"]
-    assert ctx.bot.send_photo.call_args.kwargs.get("has_spoiler") is True
+    assert not ctx.bot.send_photo.call_args.kwargs.get("has_spoiler")
 
     # Grant IPL too -> /flex Virat Kohli shows [ODI] [IPL] only (not TEST)
     ctx.bot.send_photo.reset_mock()

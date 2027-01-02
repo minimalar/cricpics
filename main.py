@@ -21,11 +21,26 @@ from telegram.ext import (
 from config import Settings, configure_logging, settings
 from handlers import CallbackDeduplicator
 from handlers.addplayer import build_addplayer_conversation_handler
-from handlers.admin import admins_command, demote_command, promote_command
+from handlers.admin import (
+    ADMIN_ONLY_BOT_COMMANDS,
+    OWNER_ONLY_BOT_COMMANDS,
+    PUBLIC_BOT_COMMANDS,
+    admins_command,
+    cben_command,
+    demote_command,
+    promote_command,
+    sync_all_command_menus,
+)
 from handlers.collection import (
     givecard_command,
     mycards_command,
     mycards_filter_callback,
+)
+from handlers.economy import (
+    addcash_command,
+    bal_command,
+    market_callback,
+    market_command,
 )
 from handlers.editplayer import build_editplayer_conversation_handler
 from handlers.flex import (
@@ -44,6 +59,7 @@ from handlers.search import (
     process_due_searches,
     search_choice_callback,
     search_command,
+    search_duel_callback,
 )
 from handlers.spawn import (
     group_message_tracker,
@@ -54,32 +70,18 @@ from handlers.spawn import (
 from handlers.start import start_command
 from services.admin_manager import AdminManager
 from services.collection_manager import CollectionManager
+from services.currency_manager import CurrencyManager
 from services.database import PostgresDatabase
 from services.dataset_manager import DatasetManager
 from services.github_upload import GitHubUploader
+from services.market_manager import MarketManager
 from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
 
 logger = logging.getLogger(__name__)
 
 
-BOT_COMMANDS: tuple[BotCommand, ...] = (
-    BotCommand("start", "Welcome message and bot guide"),
-    BotCommand("flex", "View a flex card you own"),
-    BotCommand("mycards", "View all cards in your collection"),
-    BotCommand("search", "Search 1 hour for a card by role"),
-    BotCommand("win", "Claim an active group card drop"),
-    BotCommand("players", "Browse registered players and formats"),
-    BotCommand("addplayer", "Register a new player (admins only)"),
-    BotCommand("editplayer", "Update player image or stats (admins only)"),
-    BotCommand("removeplayer", "Remove a player from dataset (admins only)"),
-    BotCommand("inspect", "Inspect stored player ratings (admins only)"),
-    BotCommand("givecard", "Grant a card for testing (admins only)"),
-    BotCommand("testspawn", "Trigger a test drop in a group (admins only)"),
-    BotCommand("admins", "View bot owner and promoted admins"),
-    BotCommand("promote", "Promote a user to admin (owner only)"),
-    BotCommand("demote", "Demote a promoted admin (owner only)"),
-)
+BOT_COMMANDS: tuple[BotCommand, ...] = PUBLIC_BOT_COMMANDS
 
 
 async def _search_worker_loop(
@@ -108,8 +110,12 @@ async def _search_worker_loop(
 
 
 async def _post_init(application: Application) -> None:
-    """Publish Telegram bot slash commands, Web App menu button, and search worker."""
-    await application.bot.set_my_commands(list(BOT_COMMANDS))
+    """Publish scoped slash commands, Web App menu button, and background search worker."""
+    admin_manager = application.bot_data.get("admin_manager")
+    if isinstance(admin_manager, AdminManager):
+        await sync_all_command_menus(application.bot, admin_manager)
+    else:
+        await application.bot.set_my_commands(list(BOT_COMMANDS))
     cfg = application.bot_data.get("settings")
     webapp_url = cfg.webapp_url if isinstance(cfg, Settings) else ""
     try:
@@ -198,6 +204,14 @@ def build_application(
     )
     search_manager.ensure_initialized()
 
+    currency_manager = CurrencyManager(
+        balances_file=cfg.user_balances_file, db=active_db
+    )
+    currency_manager.ensure_initialized()
+
+    market_manager = MarketManager(market_file=cfg.market_file, db=active_db)
+    market_manager.ensure_initialized()
+
     github_uploader = GitHubUploader(app_settings=cfg)
 
     builder = (
@@ -223,6 +237,8 @@ def build_application(
     application.bot_data["collection_manager"] = collection_manager
     application.bot_data["spawn_manager"] = spawn_manager
     application.bot_data["search_manager"] = search_manager
+    application.bot_data["currency_manager"] = currency_manager
+    application.bot_data["market_manager"] = market_manager
     application.bot_data["github_uploader"] = github_uploader
     application.bot_data["callback_dedup"] = CallbackDeduplicator()
 
@@ -232,8 +248,12 @@ def build_application(
     application.add_handler(CommandHandler("flex", flex_command))
     application.add_handler(CommandHandler("mycards", mycards_command))
     application.add_handler(CommandHandler("search", search_command))
+    application.add_handler(CommandHandler(["market", "marketplace"], market_command))
+    application.add_handler(CommandHandler(["bal", "balance"], bal_command))
     application.add_handler(CommandHandler("win", win_command))
     application.add_handler(CommandHandler("players", players_command))
+    application.add_handler(CommandHandler("cben", cben_command))
+    application.add_handler(CommandHandler("addcash", addcash_command))
     application.add_handler(CommandHandler("removeplayer", removeplayer_command))
     application.add_handler(CommandHandler("inspect", inspect_command))
     application.add_handler(CommandHandler("givecard", givecard_command))
@@ -285,6 +305,17 @@ def build_application(
     application.add_handler(
         CallbackQueryHandler(
             search_choice_callback, pattern=r"^srch:[0-9a-f]{12}:[01]$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            search_duel_callback, pattern=r"^sduel:[0-9a-f]{12}:[0-2]:[0-2]$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            market_callback,
+            pattern=r"^mkt:\d+:\d{4}-\d{2}-\d{2}:(\d+|refresh)$",
         )
     )
     application.add_handler(build_addplayer_conversation_handler())
@@ -376,7 +407,9 @@ async def _run_polling_and_web(application: Application, cfg: Settings) -> None:
                 await application.stop()
 
 
-async def _configure_webhook_on_boot(cfg: Settings) -> None:
+async def _configure_webhook_on_boot(
+    cfg: Settings, db: PostgresDatabase | None = None
+) -> None:
     """Register Telegram webhook, slash commands, and Card Vault button once server starts."""
     await asyncio.sleep(1.0)
     base_url = cfg.render_external_url.rstrip("/")
@@ -399,7 +432,11 @@ async def _configure_webhook_on_boot(cfg: Settings) -> None:
                     secret_token=cfg.telegram_webhook_secret or None,
                     drop_pending_updates=False,
                 )
-                await bot.set_my_commands(list(BOT_COMMANDS))
+                admin_manager = AdminManager(
+                    owner_id=cfg.owner_id, admins_file=cfg.admins_file, db=db
+                )
+                admin_manager.ensure_initialized()
+                await sync_all_command_menus(bot, admin_manager)
                 if cfg.webapp_url.startswith("https://"):
                     await bot.set_chat_menu_button(
                         menu_button=MenuButtonWebApp(
@@ -459,7 +496,7 @@ async def _run_render_webhook_server(cfg: Settings) -> None:
             application_ref["app"] = tg_app
         except Exception as exc:
             logger.warning("Pre-warming webhook bot app failed: %s", exc)
-        await _configure_webhook_on_boot(cfg)
+        await _configure_webhook_on_boot(cfg, db=active_db)
 
     application_ref: dict[str, Application] = {}
 

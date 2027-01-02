@@ -6,15 +6,84 @@ import html
 import logging
 from dataclasses import dataclass
 
-from telegram import MessageEntity, Update
+from telegram import (
+    Bot,
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    MessageEntity,
+    Update,
+)
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from handlers import get_admin_manager
 from services.admin_manager import AdminManager, AdminStorageError
+from utils.formatting import format_cben_menu
 
 logger = logging.getLogger(__name__)
+
+PUBLIC_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("start", "Welcome message and bot guide"),
+    BotCommand("flex", "View a flex card you own"),
+    BotCommand("mycards", "View all cards in your collection"),
+    BotCommand("search", "Search 1 hour for a card by role"),
+    BotCommand("market", "Daily Sport Marketplace (5 cards/day)"),
+    BotCommand("bal", "Check your Counters (💮) balance"),
+    BotCommand("win", "Claim an active group card drop"),
+    BotCommand("players", "Browse registered players and formats"),
+)
+
+ADMIN_ONLY_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("cben", "Admin & bot command control panel"),
+    BotCommand("addplayer", "Register a new player (admins only)"),
+    BotCommand("editplayer", "Update player image or stats (admins only)"),
+    BotCommand("removeplayer", "Remove a player from dataset (admins only)"),
+    BotCommand("inspect", "Inspect stored player ratings (admins only)"),
+    BotCommand("givecard", "Grant a card for testing (admins only)"),
+    BotCommand("testspawn", "Trigger a test drop in a group (admins only)"),
+    BotCommand("admins", "View bot owner and promoted admins"),
+)
+
+OWNER_ONLY_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("addcash", "Add Counters (💮) cash to a user (owner only)"),
+    BotCommand("promote", "Promote a user to admin (owner only)"),
+    BotCommand("demote", "Demote a promoted admin (owner only)"),
+)
+
+
+async def sync_single_user_command_menu(
+    bot: Bot, admin_manager: AdminManager, user_id: int
+) -> None:
+    """Set scoped `/` command autocomplete visibility for an admin/owner or revert normal users."""
+    set_cmds = getattr(bot, "set_my_commands", None)
+    del_cmds = getattr(bot, "delete_my_commands", None)
+    try:
+        if admin_manager.is_owner(user_id):
+            if callable(set_cmds):
+                cmds = [*PUBLIC_BOT_COMMANDS, *ADMIN_ONLY_BOT_COMMANDS, *OWNER_ONLY_BOT_COMMANDS]
+                await set_cmds(cmds, scope=BotCommandScopeChat(chat_id=user_id))
+        elif await admin_manager.is_admin(user_id):
+            if callable(set_cmds):
+                cmds = [*PUBLIC_BOT_COMMANDS, *ADMIN_ONLY_BOT_COMMANDS]
+                await set_cmds(cmds, scope=BotCommandScopeChat(chat_id=user_id))
+        else:
+            if callable(del_cmds):
+                await del_cmds(scope=BotCommandScopeChat(chat_id=user_id))
+    except TelegramError:
+        pass
+
+
+async def sync_all_command_menus(bot: Bot, admin_manager: AdminManager) -> None:
+    """Publish public `/` menu globally and scoped admin menus strictly for admins/owner."""
+    await bot.set_my_commands(
+        list(PUBLIC_BOT_COMMANDS), scope=BotCommandScopeDefault()
+    )
+    if admin_manager.owner_id is not None:
+        await sync_single_user_command_menu(bot, admin_manager, admin_manager.owner_id)
+    for entry in await admin_manager.list_admins():
+        await sync_single_user_command_menu(bot, admin_manager, int(entry["user_id"]))
 
 
 @dataclass(frozen=True)
@@ -219,9 +288,10 @@ async def promote_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             parse_mode=ParseMode.HTML,
         )
     else:
+        await sync_single_user_command_menu(context.bot, admin_manager, target.user_id)
         await message.reply_text(
             f"✅ Promoted {label} to administrator.\n"
-            "They can now register players with <code>/addplayer</code>.",
+            "They can now use <code>/cben</code> and register players with <code>/addplayer</code>.",
             parse_mode=ParseMode.HTML,
         )
 
@@ -277,6 +347,7 @@ async def demote_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             parse_mode=ParseMode.HTML,
         )
     else:
+        await sync_single_user_command_menu(context.bot, admin_manager, target.user_id)
         await message.reply_text(
             f"✅ Demoted {label}. Administrator permissions removed.",
             parse_mode=ParseMode.HTML,
@@ -332,3 +403,34 @@ async def admins_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
 
     await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cben_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only `/cben` panel listing admin, owner, and bot commands."""
+    message = update.effective_message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    admin_manager = get_admin_manager(context)
+    try:
+        authorized = await admin_manager.is_admin(user.id)
+    except AdminStorageError as exc:
+        logger.error("Failed checking admin authorization in /cben: %s", exc)
+        await message.reply_text("❌ Failed to verify administrator access.")
+        return
+
+    if not authorized:
+        logger.warning("Unauthorized /cben attempt by user_id=%s", user.id)
+        await message.reply_text(
+            "⛔ Unauthorized: <code>/cben</code> is restricted to bot administrators.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await sync_single_user_command_menu(context.bot, admin_manager, user.id)
+    await message.reply_text(
+        format_cben_menu(is_owner=admin_manager.is_owner(user.id)),
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )

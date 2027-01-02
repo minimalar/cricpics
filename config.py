@@ -129,6 +129,8 @@ class Settings:
     database_url: str = ""
     admins_file: Path = BASE_DIR / "admins.json"
     user_cards_file: Path = BASE_DIR / "user_cards.json"
+    user_balances_file: Path = BASE_DIR / "user_balances.json"
+    market_file: Path = BASE_DIR / "daily_market.json"
     github_token: str = ""
     github_owner: str = "minimalar"
     github_repo: str = "cricpics"
@@ -169,6 +171,12 @@ class Settings:
         admins_file = Path(admins_raw) if admins_raw else (BASE_DIR / "admins.json")
         cards_raw = os.getenv("USER_CARDS_FILE", "").strip()
         user_cards_file = Path(cards_raw) if cards_raw else (BASE_DIR / "user_cards.json")
+        balances_raw = os.getenv("USER_BALANCES_FILE", "").strip()
+        user_balances_file = (
+            Path(balances_raw) if balances_raw else (BASE_DIR / "user_balances.json")
+        )
+        market_raw = os.getenv("MARKET_FILE", "").strip()
+        market_file = Path(market_raw) if market_raw else (BASE_DIR / "daily_market.json")
 
         thresholds = ThresholdConfig(
             batting_suitability=_parse_int_env("BATTING_SUITABILITY_THRESHOLD", 60),
@@ -229,6 +237,8 @@ class Settings:
             database_url=os.getenv("DATABASE_URL", "").strip(),
             admins_file=admins_file,
             user_cards_file=user_cards_file,
+            user_balances_file=user_balances_file,
+            market_file=market_file,
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
             github_owner=os.getenv("GITHUB_OWNER", "minimalar").strip() or "minimalar",
             github_repo=os.getenv("GITHUB_REPO", "cricpics").strip() or "cricpics",

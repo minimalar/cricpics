@@ -3,6 +3,8 @@
 *.env.local
 admins.json
 user_cards.json
+user_balances.json
+daily_market.json
 
 # Python
 __pycache__/

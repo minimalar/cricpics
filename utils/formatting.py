@@ -40,23 +40,60 @@ Fielding: 95"""
 
 
 def format_welcome_message() -> str:
-    """Return the `/start` welcome message."""
+    """Return the `/start` welcome message showing public user commands only."""
     return (
         "<b>Cricket Player Database &amp; Flex Card Bot</b>\n\n"
-        "Explore player profiles, automatically detected roles, batting order "
-        "suitability, and bowling styles across formats "
-        "(<b>ODI</b>, <b>TEST</b>, <b>T20</b>, <b>IPL</b>).\n\n"
+        "Explore player profiles, collect cricket cards across formats "
+        "(<b>ODI</b>, <b>TEST</b>, <b>T20</b>, <b>IPL</b>), duel in 1-hour searches, "
+        "and shop daily drops in the Sport Marketplace.\n\n"
         "<b>Available Commands:</b>\n"
         "• <code>/flex &lt;player name&gt;</code> — View a flex card you own\n"
         "• <code>/mycards</code> — View all cards you own\n"
         "• <code>/search &lt;role&gt;</code> — Search 1 hour for a Wicketkeeper, Bowler, Batter, or All Rounder\n"
+        "• <code>/market</code> — Daily Sport Marketplace (5 cards/day, resets 00:00 AM IST)\n"
+        "• <code>/bal</code> / <code>/balance</code> — Check your Counters (💮) balance\n"
         "• <code>/win &lt;cricketer name&gt;</code> — Claim a group card drop\n"
-        "• <code>/players</code> — Browse all players in the database\n"
-        "• <code>/addplayer</code> / <code>/editplayer</code> / <code>/removeplayer</code> / <code>/inspect</code> — Admin database tools\n"
-        "• <code>/givecard</code> / <code>/testspawn</code> — Admin testing tools\n"
-        "• <code>/promote</code> / <code>/demote</code> / <code>/admins</code> — Manage admins (owner)\n\n"
+        "• <code>/players</code> — Browse all players in the database\n\n"
         "<i>Example:</i> <code>/flex Virat Kohli</code>"
     )
+
+
+def format_cben_menu(*, is_owner: bool = False) -> str:
+    """Return the admin-only `/cben` panel listing bot, admin, and owner commands."""
+    lines = [
+        "<b>🛠 Control Center (/cben — Admin Only)</b>",
+        "",
+        "<b>User Bot Commands:</b>",
+        "• <code>/start</code> — Welcome overview",
+        "• <code>/flex &lt;player name&gt;</code> — View an owned flex card",
+        "• <code>/mycards [format]</code> — View your collected cards",
+        "• <code>/search &lt;wicketkeeper|bowler|batter|all rounder&gt;</code> — 1-hour role search",
+        "• <code>/market</code> (<code>/marketplace</code>) — Daily 5-card Sport Marketplace",
+        "• <code>/bal</code> / <code>/balance</code> — Check Counters (💮) cash balance",
+        "• <code>/win &lt;cricketer name&gt;</code> — Claim a group drop",
+        "• <code>/players [format]</code> — Browse registered players",
+        "",
+        "<b>Admin Commands:</b>",
+        "• <code>/cben</code> — View this admin &amp; bot command panel",
+        "• <code>/addplayer</code> — Register a player via photo + caption",
+        "• <code>/editplayer</code> — Update player photo and/or specific stats",
+        "• <code>/removeplayer &lt;player&gt; [format|ALL]</code> — Remove a player record",
+        "• <code>/inspect &lt;player name&gt;</code> — Inspect stored ratings &amp; image URL",
+        "• <code>/givecard &lt;player&gt; [format|ALL]</code> — Grant cards for testing",
+        "• <code>/testspawn [gc] [options|win]</code> — Trigger an instant drop in a group",
+        "• <code>/admins</code> — View bot owner and promoted administrators",
+    ]
+    if is_owner:
+        lines.extend(
+            [
+                "",
+                "<b>Owner-Only Commands:</b>",
+                "• <code>/addcash &lt;user_id|@user|reply&gt; &lt;amount&gt;</code> — Add Counters (💮) cash",
+                "• <code>/promote &lt;user_id|reply&gt;</code> — Promote an administrator",
+                "• <code>/demote &lt;user_id|@user|reply&gt;</code> — Demote an administrator",
+            ]
+        )
+    return "\n".join(lines)
 
 
 def format_addplayer_guide() -> str:
