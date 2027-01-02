@@ -19,10 +19,12 @@ from handlers import (
     get_collection_manager,
     get_dataset_manager,
     get_draft_manager,
-    get_pvp_manager,
 )
-from handlers.pvp import render_pvp_message, resolve_opponent_user
-from services.cricket_engine import draft_slots_to_team_spec
+from handlers.pvp import resolve_opponent_user
+from services.cricket_engine import (
+    compare_draft_duels,
+    evaluate_draft_duel_team,
+)
 from services.pvp_draft_manager import (
     DRAFT_SLOT_ORDER,
     DraftDuelChallenge,
@@ -48,10 +50,65 @@ def _render_duel_challenge_text(challenge: DraftDuelChallenge) -> str:
     return (
         "⚔️ <b>1v1 BLIND DRAFT DUEL CHALLENGE</b>\n\n"
         f"<b>{html.escape(challenge.p1_username)}</b> challenges "
-        f"<b>{html.escape(challenge.p2_username)}</b> to a 60s Blind Draft Super Over!\n"
+        f"<b>{html.escape(challenge.p2_username)}</b> to a 60s Blind Draft Points Clash!\n"
         "<i>Only if accepted, secret 11-slot Draft Boards (7 Batting + 2 Pace + 2 Spin) "
-        "are sent directly to both players' Bot DMs.</i>"
+        "are sent directly to both players' Bot DMs — highest drafted team points wins!</i>"
     )
+
+
+def _format_slot_summary_line(draft: DraftSession) -> str:
+    parts = []
+    for slot in DRAFT_SLOT_ORDER:
+        placed = draft.slots.get(slot)
+        if placed is not None:
+            tag = _SLOT_DISPLAY_LABELS.get(slot, slot)
+            parts.append(f"{tag}: {placed['name']} ({str(placed['format']).upper()})")
+    return " | ".join(parts)
+
+
+def _format_draft_duel_result(
+    res: dict[str, Any], d1: DraftSession, d2: DraftSession
+) -> str:
+    a = res["team_a"]
+    b = res["team_b"]
+    lines = [
+        "⚔️ <b>1v1 BLIND DRAFT DUEL RESULT</b>",
+        f"<b>{html.escape(str(a['team_name']))}</b> ({html.escape(d1.owner_username)}) vs "
+        f"<b>{html.escape(str(b['team_name']))}</b> ({html.escape(d2.owner_username)})",
+        "",
+        "<b>📊 Points Comparison:</b>",
+        f"🏏 Batting (1–7): <b>{a['batting_points']}</b> vs <b>{b['batting_points']}</b>",
+        f"⚡ Pace Attack: <b>{a['pace_points']}</b> vs <b>{b['pace_points']}</b>",
+        f"🌀 Spin Attack: <b>{a['spin_points']}</b> vs <b>{b['spin_points']}</b>",
+        f"🧤 Fielding &amp; Synergy: <b>{a['extra_points']}</b> vs <b>{b['extra_points']}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🏅 <b>TOTAL SCORE: {a['total_points']} pts vs {b['total_points']} pts</b>",
+        "",
+    ]
+    if res["is_tie"]:
+        lines.append(f"🤝 <b>RESULT: MATCH TIED ({a['total_points']} pts each)!</b>")
+    else:
+        win_owner = (
+            d1.owner_username
+            if res["winner_id"] == d1.owner_id
+            else d2.owner_username
+        )
+        lines.append(
+            f"🏆 <b>WINNER: {html.escape(str(res['winner_name']))} ({html.escape(win_owner)}) "
+            f"wins by +{res['margin']} pts!</b>"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"<b>{html.escape(d1.owner_username)} Drafted XI:</b>",
+            f"<i>{html.escape(_format_slot_summary_line(d1))}</i>",
+            "",
+            f"<b>{html.escape(d2.owner_username)} Drafted XI:</b>",
+            f"<i>{html.escape(_format_slot_summary_line(d2))}</i>",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def _duel_challenge_keyboard(challenge_id: str) -> InlineKeyboardMarkup:
@@ -148,7 +205,7 @@ async def _duel_timeout_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         chat_id=filled.owner_id,
                         message_id=filled.message_id,
                         text=_format_draft_board(filled)
-                        + "\n\n⏱ <b>60s Complete — Draft Auto-Locked! Launching battle in group chat...</b>",
+                        + "\n\n⏱ <b>60s Complete — Draft Auto-Locked! Comparing points in group chat...</b>",
                         parse_mode=ParseMode.HTML,
                     )
                 except TelegramError:
@@ -162,7 +219,7 @@ async def _maybe_launch_duel_pvp(
     duel_id: str,
     chat_id: int,
 ) -> bool:
-    """Start 1v1 PvP Super Over in group chat once both DM `/draftduel` boards reach 11/11."""
+    """Compare both completed DM `/draftduel` teams by drafted points and post the winner."""
     draft_mgr = get_draft_manager(context)
     pair = await draft_mgr.find_duel_pair(duel_id)
     if len(pair) != 2 or any(d.status == "drafting" for d in pair):
@@ -184,7 +241,7 @@ async def _maybe_launch_duel_pvp(
     prof1 = await cm.get_profile(d1.owner_id)
     prof2 = await cm.get_profile(d2.owner_id)
 
-    spec1 = draft_slots_to_team_spec(
+    eval1 = evaluate_draft_duel_team(
         team_id=f"u_{d1.owner_id}",
         team_name=(prof1.clubhouse_name if prof1 and prof1.clubhouse_name else f"{d1.owner_username} Draft"),
         owner_id=d1.owner_id,
@@ -192,7 +249,7 @@ async def _maybe_launch_duel_pvp(
         slots={k: v for k, v in d1.slots.items() if v is not None},
         dataset_lookup=lookup,
     )
-    spec2 = draft_slots_to_team_spec(
+    eval2 = evaluate_draft_duel_team(
         team_id=f"u_{d2.owner_id}",
         team_name=(prof2.clubhouse_name if prof2 and prof2.clubhouse_name else f"{d2.owner_username} Draft"),
         owner_id=d2.owner_id,
@@ -200,12 +257,18 @@ async def _maybe_launch_duel_pvp(
         slots={k: v for k, v in d2.slots.items() if v is not None},
         dataset_lookup=lookup,
     )
+    res = compare_draft_duels(eval1, eval2)
 
     d1.status = "rewarded"
     d2.status = "rewarded"
     await draft_mgr.save_draft(d1)
     await draft_mgr.save_draft(d2)
 
+    dm_headline = (
+        f"🤝 Draft Duel Tied ({eval1['total_points']} pts each)!"
+        if res["is_tie"]
+        else f"🏆 {res['winner_name']} won ({eval1['total_points']} vs {eval2['total_points']} pts)!"
+    )
     for done_draft in (d1, d2):
         if done_draft.message_id:
             try:
@@ -213,7 +276,7 @@ async def _maybe_launch_duel_pvp(
                     chat_id=done_draft.owner_id,
                     message_id=done_draft.message_id,
                     text=_format_draft_board(done_draft)
-                    + "\n\n🚀 <b>Both Drafts Complete! Battle launched in the group chat!</b>",
+                    + f"\n\n📊 <b>{html.escape(dm_headline)}</b> (Result posted in group chat!)",
                     parse_mode=ParseMode.HTML,
                 )
             except TelegramError:
@@ -228,36 +291,19 @@ async def _maybe_launch_duel_pvp(
                 text=(
                     f"✅ <b>BLIND DRAFT COMPLETE!</b> — "
                     f"<b>{html.escape(d1.owner_username)}</b> vs <b>{html.escape(d2.owner_username)}</b>\n"
-                    "⚔️ Super Over Clash launched below 👇"
+                    "📊 Points comparison posted below 👇"
                 ),
                 parse_mode=ParseMode.HTML,
             )
         except TelegramError:
             pass
 
-    pvp_mgr = get_pvp_manager(context)
-    match = await pvp_mgr.create_challenge(
+    result_text = _format_draft_duel_result(res, d1, d2)
+    await context.bot.send_message(
         chat_id=chat_id,
-        p1_id=d1.owner_id,
-        p2_id=d2.owner_id,
-        p1_username=d1.owner_username,
-        p2_username=d2.owner_username,
-        team_p1=spec1,
-        team_p2=spec2,
-        total_overs=1,
-        auto_accept_to_toss=True,
-        is_draft_duel=True,
-    )
-    text, markup = render_pvp_message(match)
-    sent = await context.bot.send_message(
-        chat_id=chat_id,
-        text=text,
+        text=result_text,
         parse_mode=ParseMode.HTML,
-        reply_markup=markup,
     )
-    sent_id = getattr(sent, "message_id", None)
-    match.message_id = int(sent_id) if isinstance(sent_id, int) else None
-    await pvp_mgr.save_match(match)
     return True
 
 
@@ -488,7 +534,7 @@ async def draftduel_challenge_callback(
             "✅ <b>BLIND DRAFT DUEL ACCEPTED!</b>\n"
             f"<b>{html.escape(challenge.p1_username)}</b> vs <b>{html.escape(challenge.p2_username)}</b>\n\n"
             "📩 Secret 11-slot Draft Boards sent to both players' <b>Bot DMs</b>!\n"
-            "⏱ Draft all 11 slots within 60 seconds (Super Over launches here once both finish).",
+            "⏱ Draft all 11 slots within 60 seconds — teams are compared by points for the win.",
             parse_mode=ParseMode.HTML,
             reply_markup=dm_markup,
         )
@@ -558,7 +604,7 @@ async def draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         await query.edit_message_text(
             _format_draft_board(draft)
-            + "\n\n✅ <b>Draft Locked! Waiting for opponent or launching Super Over in group chat...</b>",
+            + "\n\n✅ <b>Draft Locked! Comparing points in group chat once both finish...</b>",
             parse_mode=ParseMode.HTML,
         )
     except BadRequest:
@@ -569,5 +615,5 @@ async def draft_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             context, duel_id=draft.duel_id, chat_id=draft.chat_id
         )
     await query.answer(
-        "Draft locked! Battle started in group chat!" if launched else "Draft squad locked!"
+        "Draft locked! Points result posted in group chat!" if launched else "Draft squad locked!"
     )

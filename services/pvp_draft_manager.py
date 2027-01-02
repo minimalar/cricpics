@@ -237,21 +237,20 @@ class PvPMatch:
         return None
 
     def eligible_bowlers(self) -> list[tuple[int, dict[str, Any]]]:
-        """In Draft Duel: ONLY bowlers or all-rounders at any slot 1..11 may bowl."""
+        """Return only Bowlers and All-Rounders across positions 1..11 for bowling selection."""
         order = self.bowling_team().batting_order
         exclude = self.last_bowler_idx if self.total_overs > 1 else None
         out: list[tuple[int, dict[str, Any]]] = []
-        if self.is_draft_duel:
+        for idx, rec in enumerate(order):
+            if exclude is not None and idx == exclude:
+                continue
+            if _is_bowler_or_allrounder(rec):
+                out.append((idx, rec))
+        if not out and exclude is not None:
             for idx, rec in enumerate(order):
-                if exclude is not None and idx == exclude:
-                    continue
                 if _is_bowler_or_allrounder(rec):
                     out.append((idx, rec))
-            if not out and exclude is not None:
-                for idx, rec in enumerate(order):
-                    if _is_bowler_or_allrounder(rec):
-                        out.append((idx, rec))
-        else:
+        if not out and not self.is_draft_duel:
             for idx, rec in enumerate(order):
                 if exclude is not None and idx == exclude:
                     continue

@@ -27,8 +27,10 @@ from services.admin_manager import AdminManager
 from services.clubhouse_manager import ClubhouseError, ClubhouseManager
 from services.collection_manager import CollectionManager
 from services.cricket_engine import (
+    compare_draft_duels,
     detect_team_chemistry,
     draft_slots_to_team_spec,
+    evaluate_draft_duel_team,
     pick_random_match_ground,
     resolve_delivery_outcome,
     simulate_t20_match,
@@ -327,6 +329,34 @@ async def test_cricket_engine_impact_sub_chemistry_and_draft_penalties(tmp_path:
     assert "AllRound Pace1" in eligible_names    # All-rounder at slot 4 IS allowed!
     assert "Spin Wizard2" in eligible_names      # Bowler at SPIN2 IS allowed!
 
+    # Compare proper Draft Duel placements vs penalized placements strictly by points
+    proper_slots = {
+        "1": {"name": cards[0][0], "format": cards[0][1]},
+        "2": {"name": cards[1][0], "format": cards[1][1]},
+        "3": {"name": cards[2][0], "format": cards[2][1]},
+        "4": {"name": cards[3][0], "format": cards[3][1]},  # Keeper Delta gives WK bonus too!
+        "5": {"name": cards[4][0], "format": cards[4][1]},
+        "6": {"name": cards[5][0], "format": cards[5][1]},
+        "7": {"name": cards[12][0], "format": cards[12][1]},
+        "PACE1": {"name": cards[7][0], "format": cards[7][1]},
+        "PACE2": {"name": cards[8][0], "format": cards[8][1]},
+        "SPIN1": {"name": cards[9][0], "format": cards[9][1]},
+        "SPIN2": {"name": cards[10][0], "format": cards[10][1]},
+    }
+    eval_pen = evaluate_draft_duel_team(
+        team_id="u1", team_name="Penalized XI", owner_id=1, username="u1",
+        slots=slots, dataset_lookup=lookup,
+    )
+    eval_prop = evaluate_draft_duel_team(
+        team_id="u2", team_name="Proper XI", owner_id=2, username="u2",
+        slots=proper_slots, dataset_lookup=lookup,
+    )
+    dd_cmp = compare_draft_duels(eval_pen, eval_prop)
+    assert dd_cmp["winner_name"] == "Proper XI"
+    assert eval_prop["pace_points"] > eval_pen["pace_points"]
+    assert eval_prop["spin_points"] > eval_pen["spin_points"]
+    assert eval_prop["total_points"] > eval_pen["total_points"]
+
     # Single ball privacy check: commentary must never contain numeric stat ratings
     out = resolve_delivery_outcome(
         batter=xi_records[0],
@@ -546,6 +576,16 @@ async def test_1v1_turn_based_pvp_super_over_secret_turns(tmp_path: Path) -> Non
     q_ch = SimpleNamespace(id="pvp-ch", data=choose_cb, from_user=toss_winner, answer=AsyncMock(), edit_message_text=AsyncMock())
     await pvp_callback(SimpleNamespace(callback_query=q_ch), ctx)
 
+    # Verify ONLY Bowlers and All-Rounders are shown when choosing bowler in /vs (Batter 'Finisher Zeta' excluded!)
+    sel_bwl_markup = q_ch.edit_message_text.call_args.kwargs["reply_markup"]
+    bwl_btn_labels = [b.text for r in sel_bwl_markup.inline_keyboard for b in r]
+    assert not any("Finisher Zeta" in lbl for lbl in bwl_btn_labels)
+    assert not any("Opener Alpha" in lbl for lbl in bwl_btn_labels)
+    assert not any("Keeper Delta" in lbl for lbl in bwl_btn_labels)
+    assert any("AllRound Pace1" in lbl for lbl in bwl_btn_labels)
+    assert any("Pace Spearhead1" in lbl for lbl in bwl_btn_labels)
+    assert any("Spin Wizard1" in lbl for lbl in bwl_btn_labels)
+
     # Play through all deliveries across both innings cleanly!
     last_markup = q_ch.edit_message_text.call_args.kwargs["reply_markup"]
     step_num = 0
@@ -760,7 +800,11 @@ async def test_draftduel_unique_players_hidden_roles_2_pace_2_spin_and_no_solo_d
     names2 = {c["name"] for c in final_d2.slots.values() if c}
     assert names1.isdisjoint(names2)
 
-    # Verify the PvP Super Over match was launched into the origin GROUP chat!
+    # Verify Draft Duel immediately compared points and posted the result into the origin GROUP chat!
     assert len(dm_sent_calls) == 3
     assert dm_sent_calls[2]["chat_id"] == chat.id
-    assert "1v1 SUPER OVER CLASH" in dm_sent_calls[2]["text"]
+    res_msg = dm_sent_calls[2]["text"]
+    assert "1v1 BLIND DRAFT DUEL RESULT" in res_msg
+    assert "TOTAL SCORE:" in res_msg
+    assert ("WINNER:" in res_msg) or ("MATCH TIED" in res_msg)
+    assert "1v1 SUPER OVER CLASH" not in res_msg

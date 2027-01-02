@@ -219,6 +219,11 @@ def build_team_spec_from_squad(
 ) -> TeamSpec:
     """Create a resolved `TeamSpec` from a manager's verified Clubhouse records."""
     chem = detect_team_chemistry(xi_records)
+    annotated_xi = []
+    for rec in xi_records[:MAX_STARTING_XI]:
+        rec_copy = copy.deepcopy(rec)
+        rec_copy["_detected_role"] = analyze_player(rec_copy).role
+        annotated_xi.append(rec_copy)
     return TeamSpec(
         team_id=team_id,
         team_name=team_name,
@@ -226,7 +231,7 @@ def build_team_spec_from_squad(
         username=username,
         is_ai=False,
         stadium_key=get_stadium_meta(stadium_key)["key"],
-        batting_order=copy.deepcopy(xi_records[:MAX_STARTING_XI]),
+        batting_order=annotated_xi,
         impact_player=copy.deepcopy(impact_record),
         wk_penalty=False,
         chemistry_perks=chem["perks"],
@@ -328,6 +333,95 @@ def draft_slots_to_team_spec(
         chemistry_perks=chem["perks"],
         chemistry_mods=chem["mods"],
     )
+
+
+def evaluate_draft_duel_team(
+    *,
+    team_id: str,
+    team_name: str,
+    owner_id: int | None,
+    username: str | None,
+    slots: dict[str, dict[str, Any]],
+    dataset_lookup: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute Draft Duel points from 1..7 batting slots, PACE1/2, SPIN1/2, fielding & synergy."""
+    spec = draft_slots_to_team_spec(
+        team_id=team_id,
+        team_name=team_name,
+        owner_id=owner_id,
+        username=username,
+        slots=slots,
+        dataset_lookup=dataset_lookup,
+    )
+
+    batting_pts = 0.0
+    pace_pts = 0.0
+    spin_pts = 0.0
+    fielding_sum = 0.0
+    has_keeper = False
+
+    for rec in spec.batting_order:
+        slot_tag = str(rec.get("_draft_slot", ""))
+        fielding_sum += float(rec.get("fielding", 0))
+        if float(rec.get("wicketkeeping", 0)) >= 50.0:
+            has_keeper = True
+        if slot_tag in {"1", "2", "3", "4", "5", "6", "7"}:
+            batting_pts += float((rec.get("batting_positions") or {}).get(slot_tag, 0))
+        elif slot_tag in {"PACE1", "PACE2"}:
+            pace_pts += float(rec.get("_bowl_override_rating", 10.0))
+        elif slot_tag in {"SPIN1", "SPIN2"}:
+            spin_pts += float(rec.get("_bowl_override_rating", 10.0))
+
+    bat_score = round(batting_pts)
+    pace_score = round(pace_pts)
+    spin_score = round(spin_pts)
+    fielding_score = round(fielding_sum * 0.2)
+    wk_bonus = 40 if has_keeper else 0
+    chem_bonus = 25 * len(spec.chemistry_perks)
+    extra_score = fielding_score + wk_bonus + chem_bonus
+    total_points = bat_score + pace_score + spin_score + extra_score
+
+    return {
+        "team_id": team_id,
+        "team_name": team_name,
+        "owner_id": owner_id,
+        "username": username,
+        "batting_points": bat_score,
+        "pace_points": pace_score,
+        "spin_points": spin_score,
+        "extra_points": extra_score,
+        "fielding_points": fielding_score,
+        "wk_bonus": wk_bonus,
+        "chemistry_bonus": chem_bonus,
+        "chemistry_perks": list(spec.chemistry_perks),
+        "total_points": total_points,
+    }
+
+
+def compare_draft_duels(
+    eval_a: dict[str, Any], eval_b: dict[str, Any]
+) -> dict[str, Any]:
+    """Compare two evaluated Draft Duel squads by total points and determine the winner."""
+    pts_a = int(eval_a["total_points"])
+    pts_b = int(eval_b["total_points"])
+    if pts_a > pts_b:
+        winner_id = eval_a.get("owner_id")
+        winner_name = str(eval_a["team_name"])
+    elif pts_b > pts_a:
+        winner_id = eval_b.get("owner_id")
+        winner_name = str(eval_b["team_name"])
+    else:
+        winner_id = None
+        winner_name = None
+
+    return {
+        "team_a": eval_a,
+        "team_b": eval_b,
+        "winner_id": winner_id,
+        "winner_name": winner_name,
+        "margin": abs(pts_a - pts_b),
+        "is_tie": pts_a == pts_b,
+    }
 
 
 def _synthetic_ai_card(tpl: dict[str, Any], *, scale: float, idx_offset: int) -> dict[str, Any]:
