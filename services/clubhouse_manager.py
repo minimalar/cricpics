@@ -76,6 +76,19 @@ class ClubhouseSquad:
             )
         return keys
 
+    def player_format_in_squad(self, player_name: str) -> str | None:
+        """Return the format currently assigned for `player_name`, or None if absent."""
+        target_key = canonical_name_key(player_name)
+        for item in [*self.starting_xi, *self.substitutes]:
+            if canonical_name_key(item["name"]) == target_key:
+                return item["format"]
+        if (
+            self.impact_player is not None
+            and canonical_name_key(self.impact_player["name"]) == target_key
+        ):
+            return self.impact_player["format"]
+        return None
+
     def total_selected(self) -> int:
         return (
             len(self.starting_xi)
@@ -271,6 +284,13 @@ class ClubhouseManager:
         }
 
         squad = await self.get_squad(user_id, sport=sport)
+        existing_fmt = squad.player_format_in_squad(canonical_card["name"])
+        if existing_fmt is not None and existing_fmt != norm_fmt:
+            raise ClubhouseError(
+                f"{canonical_card['name']} ({existing_fmt.upper()}) is already in your Clubhouse! "
+                f"Only one format per player is allowed — remove {existing_fmt.upper()} first to switch."
+            )
+
         # Remove from any existing role first so moving between XI/Impact/Sub is seamless.
         squad.starting_xi = [
             c

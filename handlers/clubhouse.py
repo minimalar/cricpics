@@ -130,7 +130,13 @@ async def _show_card_picker(
         fmt = str(card.get("format", "")).casefold()
         fmt_label = FORMAT_LABELS.get(fmt, fmt.upper())
         key = (canonical_name_key(name), fmt)
-        prefix = "✓ " if key in selected_keys else ""
+        other_fmt = squad.player_format_in_squad(name)
+        if key in selected_keys:
+            prefix = "✓ "
+        elif other_fmt is not None:
+            prefix = f"🔒 "
+        else:
+            prefix = ""
         rows.append(
             [
                 InlineKeyboardButton(

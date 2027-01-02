@@ -247,6 +247,26 @@ async def test_clubhouse_cricket_11_plus_1_impact_plus_3_subs(tmp_path: Path) ->
     with pytest.raises(ClubhouseError):
         await ch.assign_card(user.id, slot_type="xi", player_name="Ghost Player", fmt="odi", owned_cards=owned)
 
+    # Same player across different formats (e.g. Virat Kohli ODI + Virat Kohli T20/TEST/IPL) -> ONLY ONE allowed!
+    await cm.grant_card(user.id, "Virat Kohli", "odi")
+    await cm.grant_card(user.id, "Virat Kohli", "t20")
+    await cm.grant_card(user.id, "Virat Kohli", "test")
+    await cm.grant_card(user.id, "Virat Kohli", "ipl")
+    owned_with_vk = await cm.get_user_cards(user.id)
+
+    await ch.assign_card(user.id, slot_type="xi", player_name="Virat Kohli", fmt="odi", owned_cards=owned_with_vk)
+    for blocked_fmt in ("t20", "test", "ipl"):
+        with pytest.raises(ClubhouseError, match="Only one format per player"):
+            await ch.assign_card(
+                user.id, slot_type="xi", player_name="Virat Kohli", fmt=blocked_fmt, owned_cards=owned_with_vk
+            )
+    # Moving the SAME format (ODI) from XI -> Sub succeeds cleanly
+    await ch.assign_card(user.id, slot_type="sub", player_name="Virat Kohli", fmt="odi", owned_cards=owned_with_vk)
+    # Removing ODI unlocks adding T20
+    await ch.remove_card(user.id, player_name="Virat Kohli", fmt="odi")
+    await ch.assign_card(user.id, slot_type="xi", player_name="Virat Kohli", fmt="t20", owned_cards=owned_with_vk)
+    await ch.clear_squad(user.id)
+
     # Fill 11 XI + 1 Impact + 3 Subs = 15 max; 12th XI and 4th Sub rejected cleanly
     for i in range(MAX_STARTING_XI):
         await ch.assign_card(

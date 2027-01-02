@@ -836,17 +836,25 @@ _WEBAPP_HTML = """<!doctype html>
         addSectionBox(`🪑 Substitutes (${squad.substitutes.length}/3)`, squad.substitutes, "panel-sub");
 
         const keyOf = (item) => `${String(item.name || "").trim().toLowerCase()}|${String(item.format || "").toLowerCase()}`;
+        const nameOf = (item) => String(item.name || "").trim().toLowerCase();
         const xiSet = new Set((squad.starting_xi || []).map(keyOf));
         const subSet = new Set((squad.substitutes || []).map(keyOf));
         const impKey = squad.impact_player ? keyOf(squad.impact_player) : "";
+        const assignedFmtByName = {};
+        for (const it of [...(squad.starting_xi || []), ...(squad.substitutes || []), ...(squad.impact_player ? [squad.impact_player] : [])]) {
+          assignedFmtByName[nameOf(it)] = String(it.format || "").toLowerCase();
+        }
 
         const poolBox = document.createElement("div"); poolBox.className = "panel-box";
-        poolBox.innerHTML = `<b>Assign Owned Cards to Cricket Squad</b>`;
+        poolBox.innerHTML = `<b>Assign Owned Cards to Cricket Squad</b> <span class="sub">(1 format per player)</span>`;
         if (!cards.length) poolBox.innerHTML += `<div class="sub">Collect cards first to assign your Clubhouse squad!</div>`;
         for (const c of cards) {
           const row = document.createElement("div"); row.className = "squad-row";
           const cKey = keyOf(c);
-          const lbl = document.createElement("span"); lbl.textContent = `${c.name} (${c.format_label}) — ${c.role}`;
+          const lockedFmt = assignedFmtByName[nameOf(c)];
+          const samePlayerOtherFmt = Boolean(lockedFmt && lockedFmt !== String(c.format || "").toLowerCase());
+          const lbl = document.createElement("span");
+          lbl.textContent = `${c.name} (${c.format_label}) — ${c.role}` + (samePlayerOtherFmt ? ` [🔒 ${lockedFmt.toUpperCase()} set]` : "");
           const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "5px"; btns.style.flexWrap = "wrap";
           const slotDefs = [
             ["xi", xiSet.has(cKey) ? "✓ XI" : "+ XI", "btn-xi", xiSet.has(cKey)],
@@ -857,6 +865,7 @@ _WEBAPP_HTML = """<!doctype html>
             const b = document.createElement("button");
             b.className = `btn ${btnCls}${isSet ? " is-set" : ""}`;
             b.textContent = lblTxt;
+            b.disabled = samePlayerOtherFmt;
             b.onclick = async () => {
               try {
                 await apiPost("/api/webapp/clubhouse/assign", { slot_type: st, player_name: c.name, format: c.format });
