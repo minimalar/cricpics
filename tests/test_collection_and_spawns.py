@@ -359,11 +359,16 @@ async def test_win_and_options_race_and_admin_givecard_testspawn(tmp_path: Path)
     non_admin = SimpleNamespace(id=999, username="normie", full_name="Normie")
     gc_chat = SimpleNamespace(id=-10077, type=ChatType.SUPERGROUP)
 
-    # Non-admin rejected for /givecard and /testspawn
-    deny_gc = SimpleNamespace(chat_id=1, reply_text=AsyncMock())
-    ctx.args = ["Virat", "Kohli", "ODI"]
-    await givecard_command(SimpleNamespace(effective_user=non_admin, effective_message=deny_gc), ctx)
-    assert "Unauthorized" in deny_gc.reply_text.call_args.args[0]
+    # Non-admin & promoted-admin rejected for /givecard (strictly owner only); non-admin rejected for /testspawn
+    promoted = SimpleNamespace(id=333, username="mod", full_name="Mod")
+    await ctx.bot_data["admin_manager"].promote(
+        promoted.id, username="mod", full_name="Mod", promoted_by=owner.id
+    )
+    for caller in (non_admin, promoted):
+        deny_gc = SimpleNamespace(chat_id=1, reply_text=AsyncMock())
+        ctx.args = ["Virat", "Kohli", "ODI"]
+        await givecard_command(SimpleNamespace(effective_user=caller, effective_message=deny_gc), ctx)
+        assert "Unauthorized" in deny_gc.reply_text.call_args.args[0]
 
     deny_ts = SimpleNamespace(chat_id=-10077, reply_text=AsyncMock())
     ctx.args = []

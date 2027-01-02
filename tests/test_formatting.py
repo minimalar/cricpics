@@ -91,21 +91,25 @@ def test_players_list_and_welcome_formatting() -> None:
 
     welcome = format_welcome_message()
     assert "/flex" in welcome
-    assert "/players" in welcome
     assert "/bal" in welcome
     assert "/market" in welcome
     # Admin & owner commands must stay hidden from /start normal menu!
-    for hidden_cmd in ("/addplayer", "/editplayer", "/removeplayer", "/inspect", "/addcash", "/cben"):
+    for hidden_cmd in ("/players", "/addplayer", "/editplayer", "/removeplayer", "/inspect", "/givecard", "/addcash", "/addcontract", "/cben"):
         assert hidden_cmd not in welcome
 
     cben_admin = format_cben_menu(is_owner=False)
+    assert "/players" in cben_admin
     assert "/addplayer" in cben_admin
     assert "/removeplayer" in cben_admin
     assert "/search" in cben_admin
+    assert "/givecard" not in cben_admin
     assert "/addcash" not in cben_admin
+    assert "/addcontract" not in cben_admin
 
     cben_owner = format_cben_menu(is_owner=True)
+    assert "/givecard" in cben_owner
     assert "/addcash" in cben_owner
+    assert "/addcontract" in cben_owner
     assert "/promote" in cben_owner
 
     empty = {"odi": [], "test": [], "t20": [], "ipl": []}

@@ -494,7 +494,7 @@ _WEBAPP_HTML = """<!doctype html>
     function getInitData() { return tg ? tg.initData : ""; }
 
     function esc(s) {
-      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[m]));
+      return String(s ?? "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
     }
 
     function safeImageUrl(url) {
@@ -547,14 +547,26 @@ _WEBAPP_HTML = """<!doctype html>
     }
 
     async function apiPost(path, payload) {
-      const res = await fetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ init_data: getInitData(), ...payload }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Request failed");
-      return data;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      try {
+        const res = await fetch(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ init_data: getInitData(), ...payload }),
+          signal: controller.signal,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Request failed");
+        return data;
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          throw new Error("Server timed out. Please tap Retry or reopen from DM.");
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeoutId);
+      }
     }
 
     function switchTab(tab) {
@@ -564,6 +576,10 @@ _WEBAPP_HTML = """<!doctype html>
         document.getElementById(`view-${t}`).style.display = (t === tab) ? "block" : "none";
       });
       if (auctionPollTimer) { clearInterval(auctionPollTimer); auctionPollTimer = null; }
+      if (!getInitData()) {
+        document.getElementById("title").textContent = "Cricket Arena";
+        document.getElementById("status").textContent = "Open via Telegram Web App button (/start, /mycards, or /market in DM).";
+      }
       if (tab === "vault") loadCollection();
       if (tab === "market") loadMarket();
       if (tab === "auction") {
@@ -645,8 +661,11 @@ _WEBAPP_HTML = """<!doctype html>
       const root = document.getElementById("view-market");
       if (!getInitData()) { root.innerHTML = `<div class="empty">Open inside Telegram to access the Web Sport Marketplace.</div>`; return; }
       try {
+        document.getElementById("status").textContent = "Loading Sport Marketplace…";
         const data = await apiPost("/api/webapp/market", {});
         setBalance(data.balance);
+        document.getElementById("title").textContent = "Sport Marketplace";
+        document.getElementById("status").textContent = `Resets in ${fmtCountdown(data.resets_in_seconds)} (00:00 AM IST)`;
         root.innerHTML = "";
         const banner = document.createElement("div"); banner.className = "banner";
         banner.innerHTML = `<div><b>🏟 Daily Sport Marketplace</b><div class="sub">Resets at 00:00 AM IST (in ${fmtCountdown(data.resets_in_seconds)}) • 800–1,500 💮</div></div>`;
@@ -701,8 +720,11 @@ _WEBAPP_HTML = """<!doctype html>
       const root = document.getElementById("view-auction");
       if (!getInitData()) { root.innerHTML = `<div class="empty">Open inside Telegram to bid in the Live Auction Room.</div>`; return; }
       try {
+        if (!silent) document.getElementById("status").textContent = "Loading Live Auction Room…";
         const data = await apiPost("/api/webapp/auction", {});
         setBalance(data.balance);
+        document.getElementById("title").textContent = "Live Auction Room";
+        document.getElementById("status").textContent = `Sun–Sat Weekly • Ends in ${fmtCountdown(data.ends_in_seconds)}`;
         const bidCount = (data.user_bid_contract_ids || []).length;
         root.innerHTML = "";
         const banner = document.createElement("div"); banner.className = "banner";
@@ -759,9 +781,12 @@ _WEBAPP_HTML = """<!doctype html>
       const root = document.getElementById("view-clubhouse");
       if (!getInitData()) { root.innerHTML = `<div class="empty">Open inside Telegram to manage your Cricket Clubhouse XI.</div>`; return; }
       try {
+        document.getElementById("status").textContent = "Loading Clubhouse Squad…";
         const data = await apiPost("/api/webapp/clubhouse", {});
         const squad = data.squad;
         const cards = data.cards || [];
+        document.getElementById("title").textContent = "Cricket Clubhouse";
+        document.getElementById("status").textContent = `XI ${squad.starting_xi.length}/11 • Impact ${squad.impact_player ? 1 : 0}/1 • Subs ${squad.substitutes.length}/3`;
         root.innerHTML = "";
 
         const banner = document.createElement("div"); banner.className = "banner";
@@ -816,7 +841,12 @@ _WEBAPP_HTML = """<!doctype html>
       } catch (err) { root.innerHTML = `<div class="empty">${err.message}</div>`; }
     }
 
-    switchTab(currentTab);
+    try {
+      switchTab(currentTab);
+    } catch (bootErr) {
+      const statusEl = document.getElementById("status");
+      if (statusEl) statusEl.textContent = "Failed initializing Web App: " + (bootErr?.message || bootErr);
+    }
   </script>
 </body>
 </html>

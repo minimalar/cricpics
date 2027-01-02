@@ -109,6 +109,7 @@ def _build_ctx(tmp_path: Path, *, owner_id: int = 7074080974):
     bot = SimpleNamespace(
         send_message=AsyncMock(),
         send_photo=AsyncMock(),
+        get_chat=AsyncMock(side_effect=Exception("mock unavailable")),
     )
     return SimpleNamespace(
         bot=bot,
@@ -144,21 +145,35 @@ async def test_weekly_auction_sun_to_sat_limits_escrow_and_contracted(tmp_path: 
     for i in range(8):
         await dm.add_player(("odi", "t20", "ipl", "test")[i % 4], _player(f"Star {i}", bat3=85 + i))
 
-    # Owner adds a custom weekly contract; non-owner rejected!
+    # Owner gives a contract pack directly to a player (NOT modifying weekly Auction Room);
+    # non-owner and promoted admins are BOTH rejected!
     owner = SimpleNamespace(id=7074080974, username="owner", full_name="Owner")
-    non_owner = SimpleNamespace(id=222, username="user2", full_name="User2")
-    ctx.args = ["Mega", "Owners", "Pack"]
-    deny_msg = SimpleNamespace(reply_text=AsyncMock(), reply_to_message=None)
-    await addcontract_command(SimpleNamespace(effective_user=non_owner, effective_message=deny_msg), ctx)
-    assert "Unauthorized" in deny_msg.reply_text.call_args.args[0]
+    non_owner = SimpleNamespace(id=222, username="user2", full_name="User2", first_name="User2", is_bot=False)
+    promoted = SimpleNamespace(id=333, username="mod", full_name="Mod", is_bot=False)
+    await ctx.bot_data["admin_manager"].promote(promoted.id, username="mod", full_name="Mod", promoted_by=owner.id)
 
-    ok_msg = SimpleNamespace(reply_text=AsyncMock(), reply_to_message=None)
+    for caller in (non_owner, promoted):
+        ctx.args = ["me", "Owner", "Pack"]
+        deny_msg = SimpleNamespace(reply_text=AsyncMock(), reply_to_message=None)
+        await addcontract_command(SimpleNamespace(effective_user=caller, effective_message=deny_msg), ctx)
+        assert "Unauthorized" in deny_msg.reply_text.call_args.args[0]
+
+    # Owner replies to non_owner with /addcontract Star Bonus Pack -> grants sealed contract directly!
+    ctx.args = ["Star", "Bonus", "Pack"]
+    ok_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        reply_to_message=SimpleNamespace(from_user=non_owner),
+        entities=(),
+    )
     await addcontract_command(SimpleNamespace(effective_user=owner, effective_message=ok_msg), ctx)
-    assert "Mega Owners Pack" in ok_msg.reply_text.call_args.args[0]
+    assert "Star Bonus Pack" in ok_msg.reply_text.call_args.args[0]
+    direct_contracts = await auc.get_user_contracts(non_owner.id)
+    assert len(direct_contracts) == 1 and not direct_contracts[0].unpacked
 
+    # Meanwhile Live Auction Room still keeps its 10 weekly Sunday-Saturday contracts separate!
     _, _, _, contracts = await auc.get_weekly_contracts(now=sat_now)
     assert len(contracts) == WEEKLY_CONTRACT_COUNT == 10
-    assert contracts[0].title == "Mega Owners Pack"
+    assert all(c.is_auto for c in contracts)
 
     # Multiplayer bidding with 1,000 - 10,000 💮 bounds and max 4 contracts per user
     u1, u2 = 1001, 1002
@@ -195,7 +210,7 @@ async def test_weekly_auction_sun_to_sat_limits_escrow_and_contracted(tmp_path: 
     # Settle after Saturday ends (next Sunday 00:01 AM IST) -> u2 wins contract 0!
     after_end = ends_at + timedelta(minutes=1)
     awarded = await auc.settle_ended_auctions(now=after_end)
-    assert any(uc.user_id == u2 and uc.title == "Mega Owners Pack" for uc in awarded)
+    assert any(uc.user_id == u2 and uc.contract_id == contracts[0].contract_id for uc in awarded)
 
     # /contracted unpacks won contract into 4 random player cards!
     u2_obj = SimpleNamespace(id=u2, username="u2", first_name="U2")
@@ -306,6 +321,19 @@ async def test_webapp_market_reroll_auction_and_clubhouse_endpoints(
     cur = CurrencyManager(balances_file=tmp_path / "user_balances.json")
     cur.ensure_initialized()
     await cur.add_cash(101, 10000, username="webuser")
+
+    # 0. Verify embedded Web App JavaScript has ZERO syntax errors!
+    import re
+    import shutil
+    import subprocess
+
+    script_match = re.search(r"<script>(.*)</script>", api_mod._WEBAPP_HTML, re.S)
+    assert script_match is not None
+    if shutil.which("node"):
+        js_file = tmp_path / "webapp_syntax.js"
+        js_file.write_text(script_match.group(1), encoding="utf-8")
+        check = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+        assert check.returncode == 0, f"WebApp JS syntax error: {check.stderr}"
 
     init_data = _sign_init_data("123456:TESTTOKEN", 101, "webuser")
     transport = httpx.ASGITransport(app=api_mod.app)

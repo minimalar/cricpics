@@ -34,23 +34,23 @@ PUBLIC_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("clubhouse", "Set Cricket XI, Impact Player & Substitutes"),
     BotCommand("contracted", "Unpack auction contracts into 4 cards"),
     BotCommand("win", "Claim an active group card drop"),
-    BotCommand("players", "Browse registered players and formats"),
 )
 
 ADMIN_ONLY_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("cben", "Admin & bot command control panel"),
+    BotCommand("players", "Browse registered players (admins only)"),
     BotCommand("addplayer", "Register a new player (admins only)"),
     BotCommand("editplayer", "Update player image or stats (admins only)"),
     BotCommand("removeplayer", "Remove a player from dataset (admins only)"),
     BotCommand("inspect", "Inspect stored player ratings (admins only)"),
-    BotCommand("givecard", "Grant a card for testing (admins only)"),
     BotCommand("testspawn", "Trigger a test drop in a group (admins only)"),
     BotCommand("admins", "View bot owner and promoted admins"),
 )
 
 OWNER_ONLY_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("givecard", "Grant a player card to a user (owner only)"),
     BotCommand("addcash", "Add Counters (💮) cash to a user (owner only)"),
-    BotCommand("addcontract", "Add weekly auction contract pack (owner only)"),
+    BotCommand("addcontract", "Give a contract pack to a player (owner only)"),
     BotCommand("promote", "Promote a user to admin (owner only)"),
     BotCommand("demote", "Demote a promoted admin (owner only)"),
 )

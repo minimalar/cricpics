@@ -11,7 +11,13 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from config import FORMAT_LABELS, SUPPORTED_FORMATS
-from handlers import button_already_marked, get_callback_dedup, get_dataset_manager
+from handlers import (
+    button_already_marked,
+    get_admin_manager,
+    get_callback_dedup,
+    get_dataset_manager,
+)
+from services.admin_manager import AdminStorageError
 from services.dataset_manager import DatasetError
 from utils.formatting import format_players_list
 from utils.validators import ValidationError, normalize_format
@@ -36,9 +42,27 @@ def build_players_filter_keyboard(active_filter: str) -> InlineKeyboardMarkup:
 
 
 async def players_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Display available players across all formats or a requested format."""
+    """Admin-only `/players` command displaying registered players across formats."""
     message = update.effective_message
+    user = update.effective_user
     if message is None:
+        return
+
+    admin_manager = get_admin_manager(context)
+    try:
+        is_admin = await admin_manager.is_admin(user.id if user else None)
+    except AdminStorageError:
+        is_admin = False
+
+    if not is_admin:
+        logger.warning(
+            "Unauthorized /players attempt by user_id=%s",
+            user.id if user else "unknown",
+        )
+        await message.reply_text(
+            "⛔ Unauthorized: <code>/players</code> is restricted to bot administrators.",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     selected_format: str | None = None
@@ -88,8 +112,22 @@ async def players_filter_callback(
         return
 
     message = query.message
+    clicker = query.from_user
     if message is None:
         await query.answer()
+        return
+
+    admin_manager = get_admin_manager(context)
+    try:
+        is_admin = await admin_manager.is_admin(clicker.id if clicker else None)
+    except AdminStorageError:
+        is_admin = False
+
+    if not is_admin:
+        await query.answer(
+            "⛔ Only bot administrators can browse the database roster.",
+            show_alert=True,
+        )
         return
 
     filter_key = query.data.split(":", 1)[1]

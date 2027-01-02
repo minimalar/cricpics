@@ -499,11 +499,11 @@ def test_bot_commands_and_build_application_registers_new_commands(tmp_path: Pat
     admin_names = {c.command for c in ADMIN_ONLY_BOT_COMMANDS}
     owner_names = {c.command for c in OWNER_ONLY_BOT_COMMANDS}
 
-    assert {"start", "flex", "mycards", "search", "market", "bal", "clubhouse", "contracted", "win", "players"}.issubset(public_names)
+    assert {"start", "flex", "mycards", "search", "market", "bal", "clubhouse", "contracted", "win"}.issubset(public_names)
     # Admin & owner commands MUST stay hidden from public BOT_COMMANDS!
     assert public_names.isdisjoint(admin_names | owner_names)
-    assert {"cben", "addplayer", "editplayer", "removeplayer", "inspect", "givecard", "testspawn", "admins"}.issubset(admin_names)
-    assert {"addcash", "addcontract", "promote", "demote"}.issubset(owner_names)
+    assert {"cben", "players", "addplayer", "editplayer", "removeplayer", "inspect", "testspawn", "admins"}.issubset(admin_names)
+    assert {"givecard", "addcash", "addcontract", "promote", "demote"}.issubset(owner_names)
 
     cfg = Settings(
         telegram_bot_token="123456:TESTTOKEN",

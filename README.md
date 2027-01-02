@@ -132,16 +132,16 @@ Because both Vercel and Wispbyte connect to the same **Aiven PostgreSQL** databa
 - `/clubhouse` — Manage your Cricket squad (Starting XI up to 11 + 1 Impact Player + up to 3 Substitutes)
 - `/contracted` — Unpack won auction contracts into 4 random player cards
 - `/win <cricketer name>` — Claim an active group card drop (chance of 20–50 💮 bonus Counters)
-- `/players [format]` — Browse registered players across formats
-- `/cben` — Admin-only control panel listing all bot, admin, and owner commands
+- `/cben` — Admin-only control panel listing all bot, admin, and owner commands (admin/owner `/` menu stays hidden from regular users)
+- `/players [format]` — Owner & promoted-admin command to browse registered players across formats
 - `/addplayer` — Owner & promoted-admin registration by sending a player photo with a structured caption
 - `/editplayer` — Owner & promoted-admin command to update a player's image and/or specific stats
 - `/removeplayer <player> [format|ALL]` — Owner & promoted-admin command to remove a player record
 - `/inspect <player name>` — Owner & promoted-admin lookup showing stored numeric ratings and image URL
-- `/givecard <player> [format|ALL]` — Owner & admin command to grant cards for testing
 - `/testspawn [gc] [options|win]` — Owner & admin command to trigger a test drop in a group
+- `/givecard <player> [format|ALL]` — Owner-only command to grant cards
 - `/addcash <user_id|@username|reply> <amount>` — Owner-only command to add Counters (💮) cash
-- `/addcontract <title>` — Owner-only command to add/customize weekly auction contract packs (10/week Sun–Sat)
+- `/addcontract <user_id|@username|reply> [title]` — Owner-only command to give a sealed contract pack to a player
 - `/promote <user_id>` (or reply to message) — Owner-only command to grant admin access
 - `/demote <user_id|@username>` (or reply to message) — Owner-only command to revoke admin access
 - `/admins` — List the bot owner and promoted administrators

@@ -185,22 +185,17 @@ async def mycards_filter_callback(
 
 
 async def givecard_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only `/givecard <player name> [format|all]` to grant cards for testing."""
+    """Owner-only `/givecard <player name> [format|all]` to grant cards for testing."""
     message = update.effective_message
     user = update.effective_user
     if message is None or user is None:
         return
 
     admin_manager = get_admin_manager(context)
-    try:
-        is_admin = await admin_manager.is_admin(user.id)
-    except AdminStorageError:
-        is_admin = False
-
-    if not is_admin:
+    if not admin_manager.is_owner(user.id):
         logger.warning("Unauthorized /givecard attempt by user_id=%s", user.id)
         await message.reply_text(
-            "⛔ Unauthorized: <code>/givecard</code> is restricted to the bot owner and promoted administrators.",
+            "⛔ Unauthorized: Only the bot owner can use <code>/givecard</code>.",
             parse_mode=ParseMode.HTML,
         )
         return

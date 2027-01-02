@@ -106,16 +106,22 @@ def _sample_player(name: str, image: str = "https://raw.githubusercontent.com/mi
 
 @pytest.mark.asyncio
 async def test_start_and_players_commands(tmp_path: Path) -> None:
-    ctx = _build_context(tmp_path)
-    msg = SimpleNamespace(chat_id=100, message_id=1, reply_text=AsyncMock())
-    update = SimpleNamespace(effective_message=msg, effective_user=SimpleNamespace(id=7))
+    ctx = _build_context(tmp_path, owner_id=7074080974)
+    owner = SimpleNamespace(id=7074080974)
+    non_admin = SimpleNamespace(id=7)
 
-    await start_command(update, ctx)
+    msg = SimpleNamespace(chat_id=100, message_id=1, reply_text=AsyncMock())
+    await start_command(SimpleNamespace(effective_message=msg, effective_user=non_admin), ctx)
     msg.reply_text.assert_awaited_once()
     assert "/flex" in msg.reply_text.call_args.args[0]
 
+    # /players is admin-only: regular user denied, owner succeeds
     msg.reply_text.reset_mock()
-    await players_command(update, ctx)
+    await players_command(SimpleNamespace(effective_message=msg, effective_user=non_admin), ctx)
+    assert "Unauthorized" in msg.reply_text.call_args.args[0]
+
+    msg.reply_text.reset_mock()
+    await players_command(SimpleNamespace(effective_message=msg, effective_user=owner), ctx)
     assert "No players have been registered" in msg.reply_text.call_args.args[0]
 
 
@@ -249,19 +255,34 @@ async def test_flex_fuzzy_suggestion_and_missing_image_fallback(tmp_path: Path) 
 
 @pytest.mark.asyncio
 async def test_players_filter_callback_switches_formats(tmp_path: Path) -> None:
-    ctx = _build_context(tmp_path)
+    ctx = _build_context(tmp_path, owner_id=7074080974)
     dm: DatasetManager = ctx.bot_data["dataset_manager"]
     await dm.add_player("odi", _sample_player("Virat Kohli"))
     await dm.add_player("ipl", _sample_player("MS Dhoni"))
 
+    owner = SimpleNamespace(id=7074080974)
+    non_admin = SimpleNamespace(id=999)
+
     msg = SimpleNamespace(chat_id=1, message_id=5, reply_text=AsyncMock())
-    await players_command(SimpleNamespace(effective_message=msg), ctx)
+    await players_command(SimpleNamespace(effective_message=msg, effective_user=owner), ctx)
     markup = msg.reply_text.call_args.kwargs["reply_markup"]
 
     filter_msg = SimpleNamespace(chat_id=1, message_id=6, reply_markup=markup)
+    deny_q = SimpleNamespace(
+        id="plr-deny",
+        data="plr:ipl",
+        from_user=non_admin,
+        message=filter_msg,
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    await players_filter_callback(SimpleNamespace(callback_query=deny_q), ctx)
+    assert deny_q.answer.call_args.kwargs.get("show_alert") is True
+
     query = SimpleNamespace(
         id="plr-1",
         data="plr:ipl",
+        from_user=owner,
         message=filter_msg,
         answer=AsyncMock(),
         edit_message_text=AsyncMock(),

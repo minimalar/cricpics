@@ -46,7 +46,7 @@ def _build_unpack_keyboard(user_id: int, contracts: list[UserContract]) -> Inlin
 async def addcontract_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Owner-only `/addcontract` to add weekly auction packs or gift a contract."""
+    """Owner-only `/addcontract` to give sealed player contracts (unpack via `/contracted`)."""
     message = update.effective_message
     user = update.effective_user
     if message is None or user is None:
@@ -56,125 +56,90 @@ async def addcontract_command(
     if not admin_manager.is_owner(user.id):
         logger.warning("Unauthorized /addcontract attempt by user_id=%s", user.id)
         await message.reply_text(
-            "⛔ Unauthorized: Only the bot owner can add contracts.",
+            "⛔ Unauthorized: Only the bot owner can give player contracts.",
             parse_mode=ParseMode.HTML,
         )
         return
 
     args = list(context.args or ())
     usage = (
-        "<b>Add Contract Pack (Owner Only)</b>\n\n"
-        "<b>Weekly Live Auction (up to 10/week, Sun–Sat):</b>\n"
-        "• <code>/addcontract Elite Pacers Contract</code> — Add/replace an open slot this week\n"
-        "• <code>/addcontract next Mega World XI Pack</code> — Add to next week's auction\n\n"
-        "<b>Grant Contract Directly to User (for instant /contracted unpack):</b>\n"
-        "• Reply to a user: <code>/addcontract gift Star Pack</code>\n"
-        "• By user ID: <code>/addcontract gift 123456789 Star Pack</code>"
+        "<b>Give Player Contract Pack (Owner Only)</b>\n\n"
+        "<b>Usage:</b>\n"
+        "• Reply to a player's message: <code>/addcontract [Contract Title]</code>\n"
+        "• By user ID or @username: <code>/addcontract 123456789 [Contract Title]</code>\n"
+        "• Give to yourself: <code>/addcontract me [Contract Title]</code>\n\n"
+        "<i>Players unpack their contract (4 random cards) with</i> <code>/contracted</code>."
     )
-    if not args:
+
+    target_id: int | None = None
+    target_username: str | None = None
+    target_full_name: str | None = None
+    title = ""
+
+    if message.reply_to_message and message.reply_to_message.from_user:
+        replied = message.reply_to_message.from_user
+        if replied.is_bot:
+            await message.reply_text("❌ Cannot give a contract to a bot.")
+            return
+        target_id = replied.id
+        target_username = replied.username
+        target_full_name = replied.full_name
+        title = " ".join(args).strip() or "Signed Contract Pack"
+    elif not args:
         await message.reply_text(usage, parse_mode=ParseMode.HTML)
         return
-
-    auction_manager = get_auction_manager(context)
-    mode_token = args[0].strip().casefold()
-
-    if mode_token == "gift":
-        rest = args[1:]
-        if not rest:
-            await message.reply_text(usage, parse_mode=ParseMode.HTML)
-            return
-
-        target_id: int | None = None
-        target_username: str | None = None
-        target_full_name: str | None = None
-        title = ""
-
-        if message.reply_to_message and message.reply_to_message.from_user:
-            replied = message.reply_to_message.from_user
-            if replied.is_bot:
-                await message.reply_text("❌ Cannot gift a contract to a bot.")
-                return
-            target_id = replied.id
-            target_username = replied.username
-            target_full_name = replied.full_name
-            title = " ".join(rest).strip()
-        elif len(rest) >= 2 and (rest[0].lstrip("-").isdigit() or rest[0].startswith("@")):
-            saved_args = context.args
-            context.args = [rest[0]]
-            try:
-                resolved = await _resolve_target_user(
-                    update,
-                    context,
-                    command_name="addcontract",
-                    admin_manager=admin_manager,
-                )
-            finally:
-                context.args = saved_args
-            if resolved.error or resolved.user_id is None:
-                await message.reply_text(
-                    resolved.error or "Unable to resolve target user.",
-                    parse_mode=ParseMode.HTML,
-                )
-                return
-            target_id = resolved.user_id
-            target_username = resolved.username
-            target_full_name = resolved.full_name
-            title = " ".join(rest[1:]).strip()
-        else:
-            target_id = user.id
-            target_username = user.username
-            target_full_name = user.full_name
-            title = " ".join(rest).strip()
-
-        if not title:
-            await message.reply_text("❌ Please provide a contract title.")
-            return
-
+    elif args[0].strip().casefold() in {"me", "self"}:
+        target_id = user.id
+        target_username = user.username
+        target_full_name = user.full_name
+        title = " ".join(args[1:]).strip() or "Signed Contract Pack"
+    elif args[0].lstrip("-").isdigit() or args[0].startswith("@"):
+        saved_args = context.args
+        context.args = [args[0]]
         try:
-            uc = await auction_manager.grant_contract(
-                target_id,
-                title,
-                username=target_username,
-                source="owner",
+            resolved = await _resolve_target_user(
+                update,
+                context,
+                command_name="addcontract",
+                admin_manager=admin_manager,
             )
-        except AuctionError as exc:
-            await message.reply_text(f"❌ {html.escape(str(exc))}")
+        finally:
+            context.args = saved_args
+        if resolved.error or resolved.user_id is None:
+            await message.reply_text(
+                resolved.error or "Unable to resolve target player.",
+                parse_mode=ParseMode.HTML,
+            )
             return
-
-        label = _format_user_label(target_id, target_username, target_full_name)
+        target_id = resolved.user_id
+        target_username = resolved.username
+        target_full_name = resolved.full_name
+        title = " ".join(args[1:]).strip() or "Signed Contract Pack"
+    else:
         await message.reply_text(
-            f"📦 Granted contract <b>{html.escape(uc.title)}</b> ({PLAYERS_PER_CONTRACT} random cards) to {label}.\n"
-            "They can unpack it using <code>/contracted</code>!",
+            "❌ Specify a target player (reply to them or pass their user ID / @username).\n\n"
+            + usage,
             parse_mode=ParseMode.HTML,
         )
         return
 
-    next_week = False
-    if mode_token == "next":
-        next_week = True
-        args = args[1:]
-
-    title = " ".join(args).strip()
-    if not title:
-        await message.reply_text(usage, parse_mode=ParseMode.HTML)
-        return
-
+    assert target_id is not None
+    auction_manager = get_auction_manager(context)
     try:
-        contract = await auction_manager.add_owner_contract(
+        uc = await auction_manager.grant_contract(
+            target_id,
             title,
-            next_week=next_week,
-            created_by=user.id,
+            username=target_username,
+            source="owner",
         )
     except AuctionError as exc:
         await message.reply_text(f"❌ {html.escape(str(exc))}")
         return
 
-    when_label = "Next Week" if next_week else "This Week"
+    label = _format_user_label(target_id, target_username, target_full_name)
     await message.reply_text(
-        f"✅ Added Contract <b>#{contract.slot_number}</b> ({when_label} — {contract.week_key.isoformat()}):\n"
-        f"📜 <b>{html.escape(contract.title)}</b>\n"
-        f"• Base Price: <b>{contract.base_price:,} 💮</b> | Max Bid: <b>{contract.max_bid:,} 💮</b>\n"
-        f"• Players Unpacked on Win: <b>{PLAYERS_PER_CONTRACT} random cards</b>",
+        f"📦 Added contract <b>{html.escape(uc.title)}</b> ({PLAYERS_PER_CONTRACT} random players) to {label}.\n"
+        "They can unpack it using <code>/contracted</code>!",
         parse_mode=ParseMode.HTML,
     )
 
