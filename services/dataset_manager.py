@@ -33,10 +33,11 @@ def _clean_num(val: Any) -> int | float:
 
 
 def _row_to_player_record(row: tuple[Any, ...]) -> dict[str, Any]:
-    name, image, batting_positions, bowling, wicketkeeping, fielding = row
+    name, image, home_ground, batting_positions, bowling, wicketkeeping, fielding = row
     return {
         "name": str(name),
         "image": str(image or ""),
+        "home_ground": str(home_ground or "Wankhede").strip() or "Wankhede",
         "batting_positions": dict(batting_positions),
         "bowling": dict(bowling),
         "wicketkeeping": _clean_num(wicketkeeping),
@@ -139,7 +140,7 @@ class DatasetManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT name, image, batting_positions, bowling, wicketkeeping, fielding
+                        SELECT name, image, home_ground, batting_positions, bowling, wicketkeeping, fielding
                         FROM players
                         WHERE format = %s
                         ORDER BY id ASC
@@ -158,16 +159,16 @@ class DatasetManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT format, name, image, batting_positions, bowling, wicketkeeping, fielding
+                        SELECT format, name, image, home_ground, batting_positions, bowling, wicketkeeping, fielding
                         FROM players
                         ORDER BY id ASC
                         """
                     )
-                    for fmt, name, image, batting, bowling, wk, fld in cur.fetchall():
+                    for fmt, name, image, ground, batting, bowling, wk, fld in cur.fetchall():
                         fmt_key = str(fmt).casefold()
                         if fmt_key in grouped:
                             grouped[fmt_key].append(
-                                _row_to_player_record((name, image, batting, bowling, wk, fld))
+                                _row_to_player_record((name, image, ground, batting, bowling, wk, fld))
                             )
             return grouped
         except psycopg.Error as exc:
@@ -180,7 +181,7 @@ class DatasetManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT name, image, batting_positions, bowling, wicketkeeping, fielding
+                        SELECT name, image, home_ground, batting_positions, bowling, wicketkeeping, fielding
                         FROM players
                         WHERE format = %s AND name_key = %s
                         LIMIT 1
@@ -201,16 +202,17 @@ class DatasetManager:
                     cur.execute(
                         """
                         INSERT INTO players (
-                            format, name, name_key, image,
+                            format, name, name_key, image, home_ground,
                             batting_positions, bowling, wicketkeeping, fielding
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
                             normalized,
                             validated["name"],
                             target_key,
                             validated["image"],
+                            validated["home_ground"],
                             Jsonb(validated["batting_positions"]),
                             Jsonb(validated["bowling"]),
                             float(validated["wicketkeeping"]),
@@ -241,6 +243,7 @@ class DatasetManager:
                         SET name = %s,
                             name_key = %s,
                             image = %s,
+                            home_ground = %s,
                             batting_positions = %s,
                             bowling = %s,
                             wicketkeeping = %s,
@@ -253,6 +256,7 @@ class DatasetManager:
                             validated["name"],
                             new_key,
                             validated["image"],
+                            validated["home_ground"],
                             Jsonb(validated["batting_positions"]),
                             Jsonb(validated["bowling"]),
                             float(validated["wicketkeeping"]),
@@ -294,7 +298,7 @@ class DatasetManager:
                         """
                         DELETE FROM players
                         WHERE format = %s AND name_key = %s
-                        RETURNING name, image, batting_positions, bowling, wicketkeeping, fielding
+                        RETURNING name, image, home_ground, batting_positions, bowling, wicketkeeping, fielding
                         """,
                         (normalized, target_key),
                     )

@@ -450,6 +450,47 @@ async def build_ai_clubhouses(
     return teams
 
 
+def resolve_ground_modifiers(ground_name: str | None) -> dict[str, Any]:
+    """Map a match ground name (from player data) to pitch multipliers & icon."""
+    raw = str(ground_name or "").strip()
+    lower = raw.casefold()
+    if any(k in lower for k in ("wankhede", "chinnaswamy", "bengaluru", "flat", "belter")):
+        return {**STADIUM_CARDS["wankhede"], "name": raw or STADIUM_CARDS["wankhede"]["name"]}
+    if any(k in lower for k in ("chepauk", "chidambaram", "chennai", "ekana", "lucknow", "mirpur", "galle")):
+        return {**STADIUM_CARDS["chepauk"], "name": raw or STADIUM_CARDS["chepauk"]["name"]}
+    if any(k in lower for k in ("perth", "optus", "waca", "gabba", "brisbane", "wanderers")):
+        return {**STADIUM_CARDS["perth"], "name": raw or STADIUM_CARDS["perth"]["name"]}
+    if any(k in lower for k in ("lord", "headingley", "oval", "mcg", "scg", "melbourne", "sydney", "adelaide", "eden", "kotla")):
+        return {**STADIUM_CARDS["lords"], "name": raw or STADIUM_CARDS["lords"]["name"]}
+    return {
+        "key": lower or "neutral",
+        "name": raw or "Wankhede",
+        "short": raw or "Wankhede",
+        "icon": "🏟️",
+        "bat_mult": 1.04,
+        "pace_mult": 1.02,
+        "spin_mult": 1.02,
+    }
+
+
+def pick_random_match_ground(
+    team_a: TeamSpec,
+    team_b: TeamSpec,
+    *,
+    rng: random.Random | None = None,
+) -> str:
+    """Pick a random match ground from the `home_ground` fields on the match players."""
+    gen = rng or random.Random()
+    pool = [
+        str(rec.get("home_ground") or "").strip()
+        for rec in [*team_a.batting_order, *team_b.batting_order]
+        if str(rec.get("home_ground") or "").strip()
+    ]
+    if not pool:
+        pool = ["Wankhede", "Chepauk", "Perth", "Chinnaswamy", "Lord's", "MCG"]
+    return gen.choice(pool)
+
+
 def resolve_delivery_outcome(
     *,
     batter: dict[str, Any],
@@ -467,7 +508,7 @@ def resolve_delivery_outcome(
 ) -> dict[str, Any]:
     """Resolve one tactical delivery using hidden ratings (never returning raw stats)."""
     gen = rng or random.Random()
-    stadium = get_stadium_meta(stadium_key)
+    stadium = resolve_ground_modifiers(stadium_key)
     bat_mods = batting_chem or {}
     bowl_mods = bowling_chem or {}
 
@@ -858,13 +899,13 @@ def simulate_t20_match(
     toss_winner = team_a if gen.random() < 0.5 else team_b
     first_bat = toss_winner
     second_bat = team_b if first_bat is team_a else team_a
-    stadium_key = first_bat.stadium_key
+    match_ground = pick_random_match_ground(first_bat, second_bat, rng=gen)
 
     inn1 = _simulate_innings(
         batting_team=first_bat,
         bowling_team=second_bat,
         overs=overs,
-        stadium_key=stadium_key,
+        stadium_key=match_ground,
         target_runs=None,
         rng=gen,
     )
@@ -872,7 +913,7 @@ def simulate_t20_match(
         batting_team=second_bat,
         bowling_team=first_bat,
         overs=overs,
-        stadium_key=stadium_key,
+        stadium_key=match_ground,
         target_runs=inn1["runs"] + 1,
         rng=gen,
     )
@@ -910,7 +951,7 @@ def simulate_t20_match(
         "team_b_id": team_b.team_id,
         "first_bat": first_bat.team_name,
         "second_bat": second_bat.team_name,
-        "stadium": get_stadium_meta(stadium_key)["name"],
+        "stadium": match_ground,
         "inn1": inn1,
         "inn2": inn2,
         "winner_id": winner.team_id if winner else None,

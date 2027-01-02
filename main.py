@@ -61,7 +61,7 @@ from handlers.inspect import (
     inspect_format_callback,
     inspect_suggestion_callback,
 )
-from handlers.league import league_callback, league_command
+from handlers.league import league_callback, league_command, tord_callback
 from handlers.players import players_command, players_filter_callback
 from handlers.pvp import pvp_callback, vs_command
 from handlers.removeplayer import removeplayer_callback, removeplayer_command
@@ -393,7 +393,12 @@ def build_application(
     )
     application.add_handler(
         CallbackQueryHandler(
-            league_callback, pattern=r"^lg:[0-9a-f]{10}:(join|leave|force)$"
+            league_callback, pattern=r"^lg:[0-9a-f]{10}:(join|leave|force|launch)$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            tord_callback, pattern=r"^tord:[0-9a-f]{10}:.+$"
         )
     )
     application.add_handler(

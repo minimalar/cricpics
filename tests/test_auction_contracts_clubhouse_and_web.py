@@ -327,6 +327,7 @@ async def test_webapp_market_reroll_auction_and_clubhouse_endpoints(
     monkeypatch.setenv("MARKET_FILE", str(tmp_path / "daily_market.json"))
     monkeypatch.setenv("AUCTIONS_FILE", str(tmp_path / "auctions.json"))
     monkeypatch.setenv("USER_CLUBHOUSE_FILE", str(tmp_path / "user_clubhouse.json"))
+    monkeypatch.setenv("USER_PROFILES_FILE", str(tmp_path / "user_profiles.json"))
     monkeypatch.setenv("ADMINS_FILE", str(tmp_path / "admins.json"))
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("VERCEL", "")
@@ -406,3 +407,23 @@ async def test_webapp_market_reroll_auction_and_clubhouse_endpoints(
         )
         assert assign_resp.status_code == 200
         assert len(assign_resp.json()["squad"]["starting_xi"]) == 1
+        assert "league_errors" in assign_resp.json()
+
+        # Verify permanent lock & space-insensitive uniqueness on Clubhouse Name
+        p1_resp = await client.post(
+            "/api/webapp/clubhouse/profile",
+            json={"init_data": init_data, "clubhouse_name": "Web Strikers"},
+        )
+        assert p1_resp.status_code == 200
+        lock_resp = await client.post(
+            "/api/webapp/clubhouse/profile",
+            json={"init_data": init_data, "clubhouse_name": "Changed Name"},
+        )
+        assert lock_resp.status_code == 400 and "cannot be changed" in lock_resp.json()["detail"]
+
+        init_data_2 = _sign_init_data("123456:TESTTOKEN", 202, "webuser2")
+        dup_resp = await client.post(
+            "/api/webapp/clubhouse/profile",
+            json={"init_data": init_data_2, "clubhouse_name": "WebStrikers"},
+        )
+        assert dup_resp.status_code == 400 and "already owned" in dup_resp.json()["detail"]

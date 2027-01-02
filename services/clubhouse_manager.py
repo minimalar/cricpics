@@ -173,6 +173,11 @@ def validate_clubhouse_name(raw_name: str) -> str:
     return cleaned
 
 
+def clubhouse_compact_key(name: str) -> str:
+    """Canonical space-stripped casefolded Clubhouse key so spaced/unspaced names share uniqueness."""
+    return re.sub(r"\s+", "", str(name or "")).casefold()
+
+
 def get_stadium_meta(stadium_key: str | None) -> dict[str, Any]:
     """Return stadium metadata safely, defaulting to Wankhede."""
     key = str(stadium_key or DEFAULT_STADIUM_KEY).strip().casefold()
@@ -392,21 +397,31 @@ class ClubhouseManager:
         self, user_id: int, clubhouse_name: str, username: str | None
     ) -> UserProfile:
         assert self.db is not None
+        compact_target = clubhouse_compact_key(clubhouse_name)
         try:
             with self.db.connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
+                        "SELECT clubhouse_name FROM user_profiles WHERE user_id = %s",
+                        (user_id,),
+                    )
+                    own_row = cur.fetchone()
+                    if own_row is not None and str(own_row[0] or "").strip():
+                        raise ClubhouseError(
+                            f"Clubhouse name is already locked as '{own_row[0]}' and cannot be changed."
+                        )
+                    cur.execute(
                         """
                         SELECT user_id FROM user_profiles
-                        WHERE LOWER(TRIM(clubhouse_name)) = LOWER(%s)
+                        WHERE LOWER(REGEXP_REPLACE(clubhouse_name, E'\\\\s+', '', 'g')) = %s
                           AND user_id <> %s
                         LIMIT 1
                         """,
-                        (clubhouse_name, user_id),
+                        (compact_target, user_id),
                     )
                     if cur.fetchone() is not None:
                         raise ClubhouseError(
-                            f"Clubhouse name '{clubhouse_name}' is already taken! Pick another name."
+                            f"Clubhouse name '{clubhouse_name}' is already owned! Pick another name."
                         )
                     cur.execute(
                         """
@@ -443,8 +458,9 @@ class ClubhouseManager:
         *,
         username: str | None = None,
     ) -> UserProfile:
-        """Validate, check uniqueness, and store custom Clubhouse Name."""
+        """Set once (immutable thereafter), validating space-insensitive uniqueness."""
         cleaned = validate_clubhouse_name(clubhouse_name)
+        compact_target = clubhouse_compact_key(cleaned)
         if self.db is not None:
             return await asyncio.to_thread(
                 self._pg_set_clubhouse_name, user_id, cleaned, username
@@ -452,14 +468,18 @@ class ClubhouseManager:
 
         async with self._lock:
             data = _read_profiles_file(self.profiles_file)
+            existing_entry = data["profiles"].get(str(user_id))
+            if isinstance(existing_entry, dict) and str(existing_entry.get("clubhouse_name") or "").strip():
+                raise ClubhouseError(
+                    f"Clubhouse name is already locked as '{existing_entry['clubhouse_name']}' and cannot be changed."
+                )
             for uid_str, entry in data["profiles"].items():
                 if int(uid_str) != user_id and isinstance(entry, dict):
-                    existing = str(entry.get("clubhouse_name") or "").strip().casefold()
-                    if existing and existing == cleaned.casefold():
+                    existing = str(entry.get("clubhouse_name") or "").strip()
+                    if existing and clubhouse_compact_key(existing) == compact_target:
                         raise ClubhouseError(
-                            f"Clubhouse name '{cleaned}' is already taken! Pick another name."
+                            f"Clubhouse name '{cleaned}' is already owned! Pick another name."
                         )
-            existing_entry = data["profiles"].get(str(user_id))
             stadium = (
                 get_stadium_meta(existing_entry.get("home_stadium"))["key"]
                 if isinstance(existing_entry, dict)
@@ -800,28 +820,39 @@ class ClubhouseManager:
         *,
         dataset_manager: DatasetManager,
         sport: str = "cricket",
+        datasets: dict[str, list[dict[str, Any]]] | None = None,
+        profile: UserProfile | None = None,
+        squad: ClubhouseSquad | None = None,
     ) -> dict[str, Any]:
-        """Validate manager profile + 11 XI + Impact + >=1 WK + >=5 Bowlers (hiding raw stats)."""
-        profile = await self.get_profile(user_id)
-        squad = await self.get_squad(user_id, sport=sport)
+        """Validate manager profile + 11 XI + Impact + >=1 WK + >=5 Bowlers in one batched lookup."""
+        resolved_profile = profile if profile is not None else await self.get_profile(user_id)
+        resolved_squad = squad if squad is not None else await self.get_squad(user_id, sport=sport)
         errors: list[str] = []
 
-        if profile is None or not profile.clubhouse_name:
+        if resolved_profile is None or not resolved_profile.clubhouse_name:
             errors.append(
                 "Set your custom Clubhouse Name first using /start or /setclub <name>."
             )
-        if len(squad.starting_xi) < MAX_STARTING_XI:
+        if len(resolved_squad.starting_xi) < MAX_STARTING_XI:
             errors.append(
-                f"Starting XI needs {MAX_STARTING_XI} distinct cards ({len(squad.starting_xi)}/{MAX_STARTING_XI})."
+                f"Starting XI needs {MAX_STARTING_XI} distinct cards ({len(resolved_squad.starting_xi)}/{MAX_STARTING_XI})."
             )
-        if squad.impact_player is None:
+        if resolved_squad.impact_player is None:
             errors.append("Designate 1 Impact Player in your Clubhouse before entering.")
+
+        all_datasets = (
+            datasets if datasets is not None else await dataset_manager.read_all_formats()
+        )
+        lookup: dict[tuple[str, str], dict[str, Any]] = {}
+        for fmt_key, records in all_datasets.items():
+            for rec in records:
+                lookup[(canonical_name_key(str(rec.get("name", ""))), fmt_key)] = rec
 
         xi_records: list[dict[str, Any]] = []
         wk_count = 0
         bowler_count = 0
-        for item in squad.starting_xi:
-            rec = await dataset_manager.get_player(item["format"], item["name"])
+        for item in resolved_squad.starting_xi:
+            rec = lookup.get((canonical_name_key(item["name"]), item["format"]))
             if rec is None:
                 errors.append(
                     f"Card {item['name']} ({item['format'].upper()}) was not found in the database."
@@ -835,18 +866,21 @@ class ClubhouseManager:
                 bowler_count += 1
 
         impact_record: dict[str, Any] | None = None
-        if squad.impact_player is not None:
-            imp_rec = await dataset_manager.get_player(
-                squad.impact_player["format"], squad.impact_player["name"]
+        if resolved_squad.impact_player is not None:
+            imp_rec = lookup.get(
+                (
+                    canonical_name_key(resolved_squad.impact_player["name"]),
+                    resolved_squad.impact_player["format"],
+                )
             )
             if imp_rec is None:
                 errors.append(
-                    f"Impact card {squad.impact_player['name']} ({squad.impact_player['format'].upper()}) was not found."
+                    f"Impact card {resolved_squad.impact_player['name']} ({resolved_squad.impact_player['format'].upper()}) was not found."
                 )
             else:
-                impact_record = {**imp_rec, "format": squad.impact_player["format"]}
+                impact_record = {**imp_rec, "format": resolved_squad.impact_player["format"]}
 
-        if len(squad.starting_xi) == MAX_STARTING_XI:
+        if len(resolved_squad.starting_xi) == MAX_STARTING_XI:
             if wk_count < 1:
                 errors.append(
                     "Starting XI must include at least 1 capable Wicketkeeper."
@@ -859,8 +893,8 @@ class ClubhouseManager:
         return {
             "valid": len(errors) == 0,
             "errors": errors,
-            "profile": profile,
-            "squad": squad,
+            "profile": resolved_profile,
+            "squad": resolved_squad,
             "xi_records": xi_records,
             "impact_record": impact_record,
         }

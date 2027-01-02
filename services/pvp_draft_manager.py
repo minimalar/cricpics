@@ -22,6 +22,7 @@ from services.cricket_engine import (
     build_ai_clubhouses,
     draft_slots_to_team_spec,
     get_player_suitable_styles,
+    pick_random_match_ground,
     resolve_delivery_outcome,
     simulate_t20_match,
 )
@@ -118,6 +119,7 @@ class PvPMatch:
     team_p2: dict[str, Any]
     message_id: int | None = None
     phase: str = "CHALLENGE"
+    match_ground: str = "Wankhede"
     total_overs: int = 1  # Super Over by default; supports 1..5
     toss_winner_id: int | None = None
     toss_call_text: str = ""
@@ -153,6 +155,7 @@ class PvPMatch:
             "team_p2": copy.deepcopy(self.team_p2),
             "message_id": self.message_id,
             "phase": self.phase,
+            "match_ground": self.match_ground,
             "total_overs": self.total_overs,
             "toss_winner_id": self.toss_winner_id,
             "toss_call_text": self.toss_call_text,
@@ -326,6 +329,7 @@ class PvPManager:
         total_overs: int = 1,
         auto_accept_to_toss: bool = False,
     ) -> PvPMatch:
+        match_ground = pick_random_match_ground(team_p1, team_p2)
         match = PvPMatch(
             match_id=uuid.uuid4().hex[:10],
             chat_id=chat_id,
@@ -336,6 +340,7 @@ class PvPManager:
             team_p1=_team_spec_to_json(team_p1),
             team_p2=_team_spec_to_json(team_p2),
             phase="TOSS_CALL" if auto_accept_to_toss else "CHALLENGE",
+            match_ground=match_ground,
             total_overs=total_overs,
             last_commentary=(
                 "🪙 Draft complete! Tap Heads or Tails to call the Toss!"
@@ -468,7 +473,6 @@ class PvPManager:
         bat_team = match.batting_team()
         bowl_team = match.bowling_team()
         batter = match.active_batter()
-        stadium_key = match.team_p1["stadium_key"] if match.innings == 1 else match.team_p2["stadium_key"]
         is_pp = (match.balls // 6) == 0
 
         outcome = resolve_delivery_outcome(
@@ -478,7 +482,7 @@ class PvPManager:
             chosen_style=chosen_style,
             shot=match.current_shot,
             length=length,
-            stadium_key=stadium_key,
+            stadium_key=match.match_ground,
             batting_chem=bat_team.chemistry_mods,
             bowling_chem=bowl_team.chemistry_mods,
             wk_penalty=bowl_team.wk_penalty,

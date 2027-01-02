@@ -6,6 +6,7 @@ import logging
 import queue
 import socket
 import threading
+import time
 from contextlib import contextmanager
 from typing import Iterator
 from urllib.parse import urlparse
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS players (
     name VARCHAR(120) NOT NULL,
     name_key VARCHAR(120) NOT NULL,
     image TEXT NOT NULL DEFAULT '',
+    home_ground VARCHAR(64) NOT NULL DEFAULT 'Wankhede',
     batting_positions JSONB NOT NULL,
     bowling JSONB NOT NULL,
     wicketkeeping DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -29,6 +31,8 @@ CREATE TABLE IF NOT EXISTS players (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT uq_players_format_name UNIQUE (format, name_key)
 );
+ALTER TABLE players
+    ADD COLUMN IF NOT EXISTS home_ground VARCHAR(64) NOT NULL DEFAULT 'Wankhede';
 CREATE INDEX IF NOT EXISTS idx_players_format ON players (format);
 
 CREATE TABLE IF NOT EXISTS bot_admins (
@@ -212,8 +216,9 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     home_stadium VARCHAR(48) NOT NULL DEFAULT 'wankhede',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_user_profiles_clubhouse_unique
-    ON user_profiles (LOWER(TRIM(clubhouse_name)))
+DROP INDEX IF EXISTS idx_user_profiles_clubhouse_unique;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_profiles_clubhouse_compact
+    ON user_profiles (LOWER(REGEXP_REPLACE(clubhouse_name, E'\\s+', '', 'g')))
     WHERE clubhouse_name IS NOT NULL AND TRIM(clubhouse_name) <> '';
 
 CREATE TABLE IF NOT EXISTS league_lobbies (
@@ -257,17 +262,20 @@ class DatabaseError(RuntimeError):
 class PostgresDatabase:
     """Thread-safe, thread-free-of-background-workers PostgreSQL connection manager."""
 
-    def __init__(self, database_url: str, *, max_size: int = 5) -> None:
+    def __init__(self, database_url: str, *, max_size: int = 12) -> None:
         if not database_url or not database_url.strip():
             raise ValueError("DATABASE_URL must be non-empty.")
         self._database_url = database_url.strip()
-        self._idle: queue.LifoQueue[psycopg.Connection] = queue.LifoQueue(
+        self._idle: queue.LifoQueue[tuple[psycopg.Connection, float]] = queue.LifoQueue(
             maxsize=max(1, max_size)
         )
         self._init_lock = threading.Lock()
         self._schema_ready = False
+        self._cached_conn_kwargs: dict[str, object] | None = None
 
     def _connect_kwargs(self) -> dict[str, object]:
+        if self._cached_conn_kwargs is not None:
+            return dict(self._cached_conn_kwargs)
         kwargs: dict[str, object] = {"connect_timeout": 30, "gssencmode": "disable"}
         try:
             parsed = urlparse(self._database_url)
@@ -279,12 +287,14 @@ class PostgresDatabase:
                     kwargs["hostaddr"] = infos[0][4][0]
         except OSError:
             pass
-        return kwargs
+        self._cached_conn_kwargs = kwargs
+        return dict(kwargs)
 
     def _borrow_connection(self) -> psycopg.Connection:
+        now = time.monotonic()
         while True:
             try:
-                conn = self._idle.get_nowait()
+                conn, last_used = self._idle.get_nowait()
             except queue.Empty:
                 return psycopg.connect(self._database_url, **self._connect_kwargs())
 
@@ -293,8 +303,10 @@ class PostgresDatabase:
             try:
                 if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                     conn.rollback()
-                conn.execute("SELECT 1")
-                conn.commit()
+                # Skip remote SELECT 1 ping when connection was actively used within 20s.
+                if (now - last_used) >= 20.0:
+                    conn.execute("SELECT 1")
+                    conn.commit()
                 return conn
             except psycopg.Error:
                 try:
@@ -308,7 +320,7 @@ class PostgresDatabase:
         try:
             if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
                 conn.rollback()
-            self._idle.put_nowait(conn)
+            self._idle.put_nowait((conn, time.monotonic()))
         except (queue.Full, psycopg.Error):
             try:
                 conn.close()
@@ -377,7 +389,7 @@ class PostgresDatabase:
         """Close all idle pooled connections cleanly."""
         while True:
             try:
-                conn = self._idle.get_nowait()
+                conn, _ = self._idle.get_nowait()
             except queue.Empty:
                 break
             try:

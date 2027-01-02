@@ -21,11 +21,9 @@ from handlers import (
     get_settings,
 )
 from handlers.admin import _resolve_target_user
-from services.clubhouse_manager import get_stadium_meta
 from services.cricket_engine import (
     STYLE_LABELS,
     build_team_spec_from_squad,
-    detect_team_chemistry,
     get_player_suitable_styles,
 )
 from services.pvp_draft_manager import PvPDraftError, PvPMatch
@@ -86,14 +84,12 @@ def render_pvp_message(match: PvPMatch) -> tuple[str, InlineKeyboardMarkup | Non
     """Format the single edited PvP message & phase-restricted inline buttons (no numeric ratings)."""
     p1_team = match.team_p1
     p2_team = match.team_p2
-    st1 = get_stadium_meta(p1_team.get("stadium_key"))
-    st2 = get_stadium_meta(p2_team.get("stadium_key"))
 
     lines = [
         f"⚔️ <b>1v1 SUPER OVER CLASH ({match.total_overs} Over)</b>",
         f"<b>{html.escape(p1_team['team_name'])}</b> ({html.escape(match.p1_username)}) vs "
         f"<b>{html.escape(p2_team['team_name'])}</b> ({html.escape(match.p2_username)})",
-        f"🏟️ Grounds: {st1['icon']} {html.escape(st1['short'])} | {st2['icon']} {html.escape(st2['short'])}",
+        f"🏟️ Ground: <b>{html.escape(match.match_ground)}</b>",
     ]
 
     p1_chem = p1_team.get("chemistry_perks") or []

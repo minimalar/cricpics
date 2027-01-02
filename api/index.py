@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl
@@ -32,7 +33,6 @@ from services.auction_manager import (
 )
 from services.clubhouse_manager import (
     MAX_SUBSTITUTES,
-    STADIUM_CARDS,
     ClubhouseError,
     ClubhouseManager,
     SlotType,
@@ -156,11 +156,6 @@ class WebAppClubhouseCardRequest(BaseModel):
 class WebAppClubhouseNameRequest(BaseModel):
     init_data: str
     clubhouse_name: str
-
-
-class WebAppStadiumRequest(BaseModel):
-    init_data: str
-    stadium_key: str
 
 
 app = FastAPI(title="Cricket Player Database Bot API", version="1.0.0")
@@ -583,7 +578,7 @@ _WEBAPP_HTML = """<!doctype html>
 
     async function apiPost(path, payload) {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const timeoutId = setTimeout(() => controller.abort(), 25000);
       try {
         const res = await fetch(path, {
           method: "POST",
@@ -619,7 +614,7 @@ _WEBAPP_HTML = """<!doctype html>
       if (tab === "market") loadMarket();
       if (tab === "auction") {
         loadAuction();
-        auctionPollTimer = setInterval(() => loadAuction(true), 5000);
+        auctionPollTimer = setInterval(() => loadAuction(true), 12000);
       }
       if (tab === "clubhouse") loadClubhouse();
     }
@@ -734,13 +729,21 @@ _WEBAPP_HTML = """<!doctype html>
           buyBtn.textContent = slot.purchased ? "✅ Purchased" : `🛒 Buy • ${slot.price.toLocaleString()} 💮`;
           buyBtn.onclick = async (e) => {
             e.stopPropagation();
+            if (buyBtn.disabled) return;
             buyBtn.disabled = true;
+            buyBtn.textContent = "⏳ Buying…";
             try {
               const res = await apiPost("/api/webapp/market/buy", { market_date: data.date, slot_index: slot.slot_index });
               setBalance(res.balance);
+              slot.purchased = true;
+              buyBtn.className = "btn btn-ghost";
+              buyBtn.textContent = "✅ Purchased";
               showToast(`🎉 Signed ${res.card_name} (${res.format_label})!`);
-              loadMarket();
-            } catch (err) { showToast("❌ " + err.message); buyBtn.disabled = false; }
+            } catch (err) {
+              showToast("❌ " + err.message);
+              buyBtn.disabled = false;
+              buyBtn.textContent = `🛒 Buy • ${slot.price.toLocaleString()} 💮`;
+            }
           };
           body.appendChild(buyBtn);
           card.appendChild(wrap); card.appendChild(body);
@@ -812,140 +815,163 @@ _WEBAPP_HTML = """<!doctype html>
       } catch (err) { if (!silent) root.innerHTML = `<div class="empty">${err.message}</div>`; }
     }
 
+    let clubState = null;
+
+    function renderClubhouse() {
+      const root = document.getElementById("view-clubhouse");
+      if (!clubState) return;
+      const squad = clubState.squad;
+      const cards = clubState.cards || [];
+      const profile = clubState.profile || {};
+      const chemPerks = clubState.chemistry_perks || [];
+      const leagueErrs = clubState.league_errors || [];
+      const clubName = profile.clubhouse_name || "";
+      document.getElementById("title").textContent = clubName ? `Clubhouse • ${clubName}` : "Cricket Clubhouse";
+      document.getElementById("status").textContent = `XI ${squad.starting_xi.length}/11 • Impact ${squad.impact_player ? 1 : 0}/1 • Subs ${squad.substitutes.length}/4`;
+      root.innerHTML = "";
+
+      const profBox = document.createElement("div"); profBox.className = "panel-box";
+      if (clubName) {
+        profBox.innerHTML = `<b>🔒 Clubhouse Name:</b> <span style="color:#fde68a;font-weight:700;">${esc(clubName)}</span> <span class="sub">(Locked permanently)</span>`;
+      } else {
+        profBox.innerHTML = `<b>🏟️ Set Your Permanent Clubhouse Name</b> <div class="sub">Unique even without spaces — cannot be changed once saved!</div>`;
+        const nameRow = document.createElement("div"); nameRow.className = "bid-row"; nameRow.style.marginTop = "8px";
+        const nameInp = document.createElement("input");
+        nameInp.type = "text"; nameInp.className = "num-input"; nameInp.style.flex = "1"; nameInp.style.textAlign = "left";
+        nameInp.maxLength = 24; nameInp.placeholder = "3-24 letters/numbers/spaces (permanent)";
+        const saveClubBtn = document.createElement("button"); saveClubBtn.className = "btn btn-primary"; saveClubBtn.textContent = "Lock Name";
+        saveClubBtn.onclick = async () => {
+          if (saveClubBtn.disabled) return;
+          saveClubBtn.disabled = true;
+          saveClubBtn.textContent = "Saving…";
+          try {
+            const r = await apiPost("/api/webapp/clubhouse/profile", { clubhouse_name: nameInp.value });
+            clubState.profile = r.profile;
+            showToast("✅ Clubhouse name locked!");
+            renderClubhouse();
+          } catch (err) {
+            showToast("❌ " + err.message);
+            saveClubBtn.disabled = false;
+            saveClubBtn.textContent = "Lock Name";
+          }
+        };
+        nameRow.appendChild(nameInp); nameRow.appendChild(saveClubBtn);
+        profBox.appendChild(nameRow);
+      }
+      const readyDiv = document.createElement("div"); readyDiv.className = "sub"; readyDiv.style.marginTop = "8px";
+      readyDiv.textContent = leagueErrs.length ? ("League Status: " + leagueErrs[0]) : "✅ Ready for 8-Team League Championship!";
+      profBox.appendChild(readyDiv);
+      if (chemPerks.length) {
+        const chemDiv = document.createElement("div"); chemDiv.className = "sub"; chemDiv.style.marginTop = "6px"; chemDiv.style.color = "#86efac";
+        chemDiv.textContent = "Chemistry: " + chemPerks.join(" • ");
+        profBox.appendChild(chemDiv);
+      }
+      root.appendChild(profBox);
+
+      const applyMutationState = (res) => {
+        clubState.squad = res.squad;
+        if (res.chemistry_perks !== undefined) clubState.chemistry_perks = res.chemistry_perks;
+        if (res.league_errors !== undefined) clubState.league_errors = res.league_errors;
+        renderClubhouse();
+      };
+
+      const banner = document.createElement("div"); banner.className = "banner";
+      banner.innerHTML = `<div><b>🏏 Cricket Clubhouse Squad (16 Cards)</b><div class="sub">XI (${squad.starting_xi.length}/11) • Impact (${squad.impact_player ? 1 : 0}/1) • Subs (${squad.substitutes.length}/4)</div></div>`;
+      const clrBtn = document.createElement("button"); clrBtn.className = "btn btn-danger"; clrBtn.textContent = "🗑 Clear";
+      clrBtn.onclick = async () => {
+        if (clrBtn.disabled) return;
+        clrBtn.disabled = true; clrBtn.textContent = "Clearing…";
+        try {
+          const res = await apiPost("/api/webapp/clubhouse/clear", {});
+          showToast("🧹 Squad cleared");
+          applyMutationState(res);
+        } catch (err) { showToast("❌ " + err.message); clrBtn.disabled = false; clrBtn.textContent = "🗑 Clear"; }
+      };
+      banner.appendChild(clrBtn);
+      root.appendChild(banner);
+
+      const addSectionBox = (heading, items, clsName) => {
+        const box = document.createElement("div"); box.className = `panel-box ${clsName}`;
+        box.innerHTML = `<b>${heading}</b>`;
+        const list = document.createElement("div"); list.className = "squad-list";
+        if (!items.length) list.innerHTML = `<div class="sub">None assigned yet.</div>`;
+        for (const item of items) {
+          const row = document.createElement("div"); row.className = "squad-row";
+          const label = document.createElement("span"); label.textContent = `${item.name} (${item.format.toUpperCase()})`;
+          const rm = document.createElement("button"); rm.className = "btn btn-danger"; rm.textContent = "✕";
+          rm.onclick = async () => {
+            if (rm.disabled) return;
+            rm.disabled = true; rm.textContent = "…";
+            try {
+              const res = await apiPost("/api/webapp/clubhouse/remove", { player_name: item.name, format: item.format });
+              applyMutationState(res);
+            } catch (err) { showToast("❌ " + err.message); rm.disabled = false; rm.textContent = "✕"; }
+          };
+          row.appendChild(label); row.appendChild(rm); list.appendChild(row);
+        }
+        box.appendChild(list); root.appendChild(box);
+      };
+      addSectionBox(`Starting XI (${squad.starting_xi.length}/11)`, squad.starting_xi, "panel-xi");
+      addSectionBox(`⚡ Impact Player (${squad.impact_player ? 1 : 0}/1)`, squad.impact_player ? [squad.impact_player] : [], "panel-impact");
+      addSectionBox(`🪑 Substitutes (${squad.substitutes.length}/4)`, squad.substitutes, "panel-sub");
+
+      const keyOf = (item) => `${String(item.name || "").trim().toLowerCase()}|${String(item.format || "").toLowerCase()}`;
+      const nameOf = (item) => String(item.name || "").trim().toLowerCase();
+      const xiSet = new Set((squad.starting_xi || []).map(keyOf));
+      const subSet = new Set((squad.substitutes || []).map(keyOf));
+      const impKey = squad.impact_player ? keyOf(squad.impact_player) : "";
+      const assignedFmtByName = {};
+      for (const it of [...(squad.starting_xi || []), ...(squad.substitutes || []), ...(squad.impact_player ? [squad.impact_player] : [])]) {
+        assignedFmtByName[nameOf(it)] = String(it.format || "").toLowerCase();
+      }
+
+      const poolBox = document.createElement("div"); poolBox.className = "panel-box";
+      poolBox.innerHTML = `<b>Assign Owned Cards to Cricket Squad</b> <span class="sub">(1 format per player)</span>`;
+      if (!cards.length) poolBox.innerHTML += `<div class="sub">Collect cards first to assign your Clubhouse squad!</div>`;
+      for (const c of cards) {
+        const row = document.createElement("div"); row.className = "squad-row";
+        const cKey = keyOf(c);
+        const lockedFmt = assignedFmtByName[nameOf(c)];
+        const samePlayerOtherFmt = Boolean(lockedFmt && lockedFmt !== String(c.format || "").toLowerCase());
+        const lbl = document.createElement("span");
+        lbl.textContent = `${c.name} (${c.format_label}) — ${c.role}` + (samePlayerOtherFmt ? ` [🔒 ${lockedFmt.toUpperCase()} set]` : "");
+        const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "5px"; btns.style.flexWrap = "wrap";
+        const slotDefs = [
+          ["xi", xiSet.has(cKey) ? "✓ XI" : "+ XI", "btn-xi", xiSet.has(cKey)],
+          ["impact", impKey === cKey ? "✓ Imp" : "+ Imp", "btn-impact", impKey === cKey],
+          ["sub", subSet.has(cKey) ? "✓ Sub" : "+ Sub", "btn-sub", subSet.has(cKey)],
+        ];
+        for (const [st, lblTxt, btnCls, isSet] of slotDefs) {
+          const b = document.createElement("button");
+          b.className = `btn ${btnCls}${isSet ? " is-set" : ""}`;
+          b.textContent = lblTxt;
+          b.disabled = samePlayerOtherFmt;
+          b.onclick = async () => {
+            if (b.disabled) return;
+            b.disabled = true; b.textContent = "…";
+            try {
+              const res = await apiPost("/api/webapp/clubhouse/assign", { slot_type: st, player_name: c.name, format: c.format });
+              showToast(`Added ${c.name} (${c.format_label})`);
+              applyMutationState(res);
+            } catch (err) {
+              showToast("❌ " + err.message);
+              b.disabled = false; b.textContent = lblTxt;
+            }
+          };
+          btns.appendChild(b);
+        }
+        row.appendChild(lbl); row.appendChild(btns); poolBox.appendChild(row);
+      }
+      root.appendChild(poolBox);
+    }
+
     async function loadClubhouse() {
       const root = document.getElementById("view-clubhouse");
       if (!getInitData()) { root.innerHTML = `<div class="empty">Open inside Telegram to manage your Cricket Clubhouse XI.</div>`; return; }
       try {
         document.getElementById("status").textContent = "Loading Clubhouse Squad…";
-        const data = await apiPost("/api/webapp/clubhouse", {});
-        const squad = data.squad;
-        const cards = data.cards || [];
-        const profile = data.profile || {};
-        const stadiums = data.stadiums || [];
-        const chemPerks = data.chemistry_perks || [];
-        const leagueErrs = data.league_errors || [];
-        const clubName = profile.clubhouse_name || "";
-        const activeStadium = profile.home_stadium || "wankhede";
-        document.getElementById("title").textContent = clubName ? `Clubhouse • ${clubName}` : "Cricket Clubhouse";
-        document.getElementById("status").textContent = `XI ${squad.starting_xi.length}/11 • Impact ${squad.impact_player ? 1 : 0}/1 • Subs ${squad.substitutes.length}/4`;
-        root.innerHTML = "";
-
-        const profBox = document.createElement("div"); profBox.className = "panel-box";
-        profBox.innerHTML = `<b>🏟️ Clubhouse Name & Home Stadium</b>`;
-        const nameRow = document.createElement("div"); nameRow.className = "bid-row"; nameRow.style.marginTop = "8px";
-        const nameInp = document.createElement("input");
-        nameInp.type = "text"; nameInp.className = "num-input"; nameInp.style.flex = "1"; nameInp.style.textAlign = "left";
-        nameInp.maxLength = 24; nameInp.placeholder = "3-24 alnum + spaces (e.g. Royal Strikers)";
-        nameInp.value = clubName;
-        const saveClubBtn = document.createElement("button"); saveClubBtn.className = "btn btn-primary"; saveClubBtn.textContent = "Save Name";
-        saveClubBtn.onclick = async () => {
-          try {
-            await apiPost("/api/webapp/clubhouse/profile", { clubhouse_name: nameInp.value });
-            showToast("✅ Clubhouse name saved!");
-            loadClubhouse();
-          } catch (err) { showToast("❌ " + err.message); }
-        };
-        nameRow.appendChild(nameInp); nameRow.appendChild(saveClubBtn);
-        profBox.appendChild(nameRow);
-        if (stadiums.length) {
-          const stadWrap = document.createElement("div"); stadWrap.style.display = "flex"; stadWrap.style.gap = "6px"; stadWrap.style.flexWrap = "wrap"; stadWrap.style.marginTop = "8px";
-          for (const st of stadiums) {
-            const sb = document.createElement("button");
-            sb.className = "btn " + (st.key === activeStadium ? "btn-primary" : "btn-ghost");
-            sb.textContent = `${st.icon} ${st.short}`;
-            sb.title = st.perk;
-            sb.onclick = async () => {
-              try {
-                await apiPost("/api/webapp/clubhouse/stadium", { stadium_key: st.key });
-                showToast(`🏟️ Home ground: ${st.name}`);
-                loadClubhouse();
-              } catch (err) { showToast("❌ " + err.message); }
-            };
-            stadWrap.appendChild(sb);
-          }
-          profBox.appendChild(stadWrap);
-        }
-        const readyDiv = document.createElement("div"); readyDiv.className = "sub"; readyDiv.style.marginTop = "8px";
-        readyDiv.textContent = leagueErrs.length ? ("League Status: " + leagueErrs[0]) : "✅ Ready for 8-Team League Championship!";
-        profBox.appendChild(readyDiv);
-        if (chemPerks.length) {
-          const chemDiv = document.createElement("div"); chemDiv.className = "sub"; chemDiv.style.marginTop = "6px"; chemDiv.style.color = "#86efac";
-          chemDiv.textContent = "Chemistry: " + chemPerks.join(" • ");
-          profBox.appendChild(chemDiv);
-        }
-        root.appendChild(profBox);
-
-        const banner = document.createElement("div"); banner.className = "banner";
-        banner.innerHTML = `<div><b>🏏 Cricket Clubhouse Squad (16 Cards)</b><div class="sub">XI (${squad.starting_xi.length}/11) • Impact (${squad.impact_player ? 1 : 0}/1) • Subs (${squad.substitutes.length}/4)</div></div>`;
-        const clrBtn = document.createElement("button"); clrBtn.className = "btn btn-danger"; clrBtn.textContent = "🗑 Clear";
-        clrBtn.onclick = async () => { await apiPost("/api/webapp/clubhouse/clear", {}); showToast("🧹 Squad cleared"); loadClubhouse(); };
-        banner.appendChild(clrBtn);
-        root.appendChild(banner);
-
-        const addSectionBox = (heading, items, clsName) => {
-          const box = document.createElement("div"); box.className = `panel-box ${clsName}`;
-          box.innerHTML = `<b>${heading}</b>`;
-          const list = document.createElement("div"); list.className = "squad-list";
-          if (!items.length) list.innerHTML = `<div class="sub">None assigned yet.</div>`;
-          for (const item of items) {
-            const row = document.createElement("div"); row.className = "squad-row";
-            const label = document.createElement("span"); label.textContent = `${item.name} (${item.format.toUpperCase()})`;
-            const rm = document.createElement("button"); rm.className = "btn btn-danger"; rm.textContent = "✕";
-            rm.onclick = async () => {
-              await apiPost("/api/webapp/clubhouse/remove", { player_name: item.name, format: item.format });
-              loadClubhouse();
-            };
-            row.appendChild(label); row.appendChild(rm); list.appendChild(row);
-          }
-          box.appendChild(list); root.appendChild(box);
-        };
-        addSectionBox(`Starting XI (${squad.starting_xi.length}/11)`, squad.starting_xi, "panel-xi");
-        addSectionBox(`⚡ Impact Player (${squad.impact_player ? 1 : 0}/1)`, squad.impact_player ? [squad.impact_player] : [], "panel-impact");
-        addSectionBox(`🪑 Substitutes (${squad.substitutes.length}/4)`, squad.substitutes, "panel-sub");
-
-        const keyOf = (item) => `${String(item.name || "").trim().toLowerCase()}|${String(item.format || "").toLowerCase()}`;
-        const nameOf = (item) => String(item.name || "").trim().toLowerCase();
-        const xiSet = new Set((squad.starting_xi || []).map(keyOf));
-        const subSet = new Set((squad.substitutes || []).map(keyOf));
-        const impKey = squad.impact_player ? keyOf(squad.impact_player) : "";
-        const assignedFmtByName = {};
-        for (const it of [...(squad.starting_xi || []), ...(squad.substitutes || []), ...(squad.impact_player ? [squad.impact_player] : [])]) {
-          assignedFmtByName[nameOf(it)] = String(it.format || "").toLowerCase();
-        }
-
-        const poolBox = document.createElement("div"); poolBox.className = "panel-box";
-        poolBox.innerHTML = `<b>Assign Owned Cards to Cricket Squad</b> <span class="sub">(1 format per player)</span>`;
-        if (!cards.length) poolBox.innerHTML += `<div class="sub">Collect cards first to assign your Clubhouse squad!</div>`;
-        for (const c of cards) {
-          const row = document.createElement("div"); row.className = "squad-row";
-          const cKey = keyOf(c);
-          const lockedFmt = assignedFmtByName[nameOf(c)];
-          const samePlayerOtherFmt = Boolean(lockedFmt && lockedFmt !== String(c.format || "").toLowerCase());
-          const lbl = document.createElement("span");
-          lbl.textContent = `${c.name} (${c.format_label}) — ${c.role}` + (samePlayerOtherFmt ? ` [🔒 ${lockedFmt.toUpperCase()} set]` : "");
-          const btns = document.createElement("div"); btns.style.display = "flex"; btns.style.gap = "5px"; btns.style.flexWrap = "wrap";
-          const slotDefs = [
-            ["xi", xiSet.has(cKey) ? "✓ XI" : "+ XI", "btn-xi", xiSet.has(cKey)],
-            ["impact", impKey === cKey ? "✓ Imp" : "+ Imp", "btn-impact", impKey === cKey],
-            ["sub", subSet.has(cKey) ? "✓ Sub" : "+ Sub", "btn-sub", subSet.has(cKey)],
-          ];
-          for (const [st, lblTxt, btnCls, isSet] of slotDefs) {
-            const b = document.createElement("button");
-            b.className = `btn ${btnCls}${isSet ? " is-set" : ""}`;
-            b.textContent = lblTxt;
-            b.disabled = samePlayerOtherFmt;
-            b.onclick = async () => {
-              try {
-                await apiPost("/api/webapp/clubhouse/assign", { slot_type: st, player_name: c.name, format: c.format });
-                showToast(`Added ${c.name} (${c.format_label})`);
-                loadClubhouse();
-              } catch (err) { showToast("❌ " + err.message); }
-            };
-            btns.appendChild(b);
-          }
-          row.appendChild(lbl); row.appendChild(btns); poolBox.appendChild(row);
-        }
-        root.appendChild(poolBox);
+        clubState = await apiPost("/api/webapp/clubhouse", {});
+        renderClubhouse();
       } catch (err) { root.innerHTML = `<div class="empty">${err.message}</div>`; }
     }
 
@@ -1061,6 +1087,24 @@ def _serialize_market_response(
     }
 
 
+_DATASETS_CACHE: dict[str, tuple[float, dict[str, list[dict[str, Any]]]]] = {}
+_DATASETS_CACHE_TTL_SECONDS = 15.0
+
+
+async def _get_datasets_cached(
+    dataset_manager: DatasetManager, cfg: Settings, db: PostgresDatabase | None
+) -> dict[str, list[dict[str, Any]]]:
+    """Short-TTL in-memory cache of player catalog per store to eliminate repeat round-trips."""
+    cache_key = f"{'pg:' + str(id(db)) if db is not None else 'fs:' + str(cfg.datasets_dir)}"
+    now = time.monotonic()
+    hit = _DATASETS_CACHE.get(cache_key)
+    if hit is not None and (now - hit[0]) < _DATASETS_CACHE_TTL_SECONDS:
+        return hit[1]
+    datasets = await dataset_manager.read_all_formats()
+    _DATASETS_CACHE[cache_key] = (now, datasets)
+    return datasets
+
+
 @app.post("/api/webapp/collection")
 async def webapp_collection(body: WebAppAuthRequest) -> JSONResponse:
     """Return the authenticated Telegram user's owned cards & balance (no numeric ratings)."""
@@ -1072,9 +1116,11 @@ async def webapp_collection(body: WebAppAuthRequest) -> JSONResponse:
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
 
-    owned_cards = await collection_manager.get_user_cards(user_id)
-    datasets = await dataset_manager.read_all_formats()
-    balance = await currency_manager.get_balance(user_id)
+    owned_cards, datasets, balance = await asyncio.gather(
+        collection_manager.get_user_cards(user_id),
+        _get_datasets_cached(dataset_manager, cfg, db),
+        currency_manager.get_balance(user_id),
+    )
 
     return JSONResponse(
         content={
@@ -1097,13 +1143,14 @@ async def webapp_market(body: WebAppAuthRequest) -> JSONResponse:
     market_manager = MarketManager(market_file=cfg.market_file, db=db)
     currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
 
-    datasets = await dataset_manager.read_all_formats()
-    today = current_ist_date()
+    datasets, balance, purchased = await asyncio.gather(
+        _get_datasets_cached(dataset_manager, cfg, db),
+        currency_manager.get_balance(user_id),
+        market_manager.get_user_purchased_slots(user_id, today := current_ist_date()),
+    )
     market = await market_manager.get_daily_market(
         datasets, target_date=today, thresholds=cfg.thresholds, user_id=user_id
     )
-    balance = await currency_manager.get_balance(user_id)
-    purchased = await market_manager.get_user_purchased_slots(user_id, today)
     return JSONResponse(content=_serialize_market_response(market, balance, purchased))
 
 
@@ -1126,7 +1173,10 @@ async def webapp_market_buy(body: WebAppMarketBuyRequest) -> JSONResponse:
     currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
     collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
 
-    datasets = await dataset_manager.read_all_formats()
+    datasets, purchased = await asyncio.gather(
+        _get_datasets_cached(dataset_manager, cfg, db),
+        market_manager.get_user_purchased_slots(user_id, today),
+    )
     market = await market_manager.get_daily_market(
         datasets, target_date=today, thresholds=cfg.thresholds, user_id=user_id
     )
@@ -1134,7 +1184,6 @@ async def webapp_market_buy(body: WebAppMarketBuyRequest) -> JSONResponse:
     if slot is None:
         raise HTTPException(status_code=404, detail="Marketplace slot not found.")
 
-    purchased = await market_manager.get_user_purchased_slots(user_id, today)
     if body.slot_index in purchased:
         raise HTTPException(status_code=400, detail="You already bought this card today.")
 
@@ -1180,11 +1229,13 @@ async def webapp_market_reroll(body: WebAppAuthRequest) -> JSONResponse:
     market_manager = MarketManager(market_file=cfg.market_file, db=db)
     currency_manager = CurrencyManager(balances_file=cfg.user_balances_file, db=db)
 
-    datasets = await dataset_manager.read_all_formats()
+    datasets, purchased = await asyncio.gather(
+        _get_datasets_cached(dataset_manager, cfg, db),
+        market_manager.get_user_purchased_slots(user_id, today),
+    )
     current_market = await market_manager.get_daily_market(
         datasets, target_date=today, thresholds=cfg.thresholds, user_id=user_id
     )
-    purchased = await market_manager.get_user_purchased_slots(user_id, today)
     if not current_market.slots:
         raise HTTPException(status_code=400, detail="No marketplace cards available.")
     if len(purchased) >= len(current_market.slots):
@@ -1230,9 +1281,11 @@ async def webapp_auction(body: WebAppAuthRequest) -> JSONResponse:
     auction_manager.ensure_initialized()
 
     await auction_manager.settle_ended_auctions()
-    week_key, starts_at, ends_at, contracts = await auction_manager.get_weekly_contracts()
+    (week_key, starts_at, ends_at, contracts), balance = await asyncio.gather(
+        auction_manager.get_weekly_contracts(),
+        currency_manager.get_balance(user_id),
+    )
     user_cids = await auction_manager.get_user_bid_contracts(user_id, week_key)
-    balance = await currency_manager.get_balance(user_id)
     from services.search_manager import datetime, timezone
 
     ends_in = max(
@@ -1286,9 +1339,38 @@ async def webapp_auction_bid(body: WebAppAuctionBidRequest) -> JSONResponse:
     )
 
 
+async def _clubhouse_state_payload(
+    user_id: int,
+    *,
+    clubhouse_manager: ClubhouseManager,
+    dataset_manager: DatasetManager,
+    cfg: Settings,
+    db: PostgresDatabase | None,
+    squad: Any | None = None,
+    profile: Any | None = None,
+) -> dict[str, Any]:
+    datasets = await _get_datasets_cached(dataset_manager, cfg, db)
+    val = await clubhouse_manager.validate_league_squad(
+        user_id,
+        dataset_manager=dataset_manager,
+        datasets=datasets,
+        profile=profile,
+        squad=squad,
+    )
+    chem = detect_team_chemistry(val["xi_records"])
+    return {
+        "ok": True,
+        "squad": val["squad"].to_dict(),
+        "profile": val["profile"].to_dict() if val["profile"] else None,
+        "chemistry_perks": chem["perks"],
+        "league_ready": val["valid"],
+        "league_errors": val["errors"],
+    }
+
+
 @app.post("/api/webapp/clubhouse")
 async def webapp_clubhouse(body: WebAppAuthRequest) -> JSONResponse:
-    """Return user's Cricket Clubhouse squad, profile, stadium perks, and owned cards."""
+    """Return user's Cricket Clubhouse squad, profile, chemistry perks, and owned cards."""
     cfg = Settings.from_env()
     user_id, _, _ = _verify_webapp_user(body.init_data, cfg)
     db = _require_webapp_db(cfg)
@@ -1301,31 +1383,28 @@ async def webapp_clubhouse(body: WebAppAuthRequest) -> JSONResponse:
     collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
 
-    val = await clubhouse_manager.validate_league_squad(
-        user_id, dataset_manager=dataset_manager
+    profile, squad, owned_cards, datasets = await asyncio.gather(
+        clubhouse_manager.get_profile(user_id),
+        clubhouse_manager.get_squad(user_id),
+        collection_manager.get_user_cards(user_id),
+        _get_datasets_cached(dataset_manager, cfg, db),
     )
-    chem = detect_team_chemistry(val["xi_records"])
-    owned_cards = await collection_manager.get_user_cards(user_id)
-    datasets = await dataset_manager.read_all_formats()
-    return JSONResponse(
-        content={
-            "squad": val["squad"].to_dict(),
-            "profile": val["profile"].to_dict() if val["profile"] else None,
-            "stadiums": [
-                {"key": s["key"], "name": s["name"], "short": s["short"], "icon": s["icon"], "perk": s["perk"]}
-                for s in STADIUM_CARDS.values()
-            ],
-            "chemistry_perks": chem["perks"],
-            "league_ready": val["valid"],
-            "league_errors": val["errors"],
-            "cards": _enrich_owned_cards(owned_cards, datasets, cfg),
-        }
+    state = await _clubhouse_state_payload(
+        user_id,
+        clubhouse_manager=clubhouse_manager,
+        dataset_manager=dataset_manager,
+        cfg=cfg,
+        db=db,
+        squad=squad,
+        profile=profile,
     )
+    state["cards"] = _enrich_owned_cards(owned_cards, datasets, cfg)
+    return JSONResponse(content=state)
 
 
 @app.post("/api/webapp/clubhouse/profile")
 async def webapp_clubhouse_profile(body: WebAppClubhouseNameRequest) -> JSONResponse:
-    """Save unique profanity-checked Clubhouse Name from Web App."""
+    """Set permanent, space-insensitive unique Clubhouse Name once from Web App."""
     cfg = Settings.from_env()
     user_id, user_name, username = _verify_webapp_user(body.init_data, cfg)
     db = _require_webapp_db(cfg)
@@ -1338,27 +1417,6 @@ async def webapp_clubhouse_profile(body: WebAppClubhouseNameRequest) -> JSONResp
     try:
         profile = await clubhouse_manager.set_clubhouse_name(
             user_id, body.clubhouse_name, username=username or user_name
-        )
-    except ClubhouseError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return JSONResponse(content={"ok": True, "profile": profile.to_dict()})
-
-
-@app.post("/api/webapp/clubhouse/stadium")
-async def webapp_clubhouse_stadium(body: WebAppStadiumRequest) -> JSONResponse:
-    """Equip a Home Stadium Card from Web App."""
-    cfg = Settings.from_env()
-    user_id, user_name, username = _verify_webapp_user(body.init_data, cfg)
-    db = _require_webapp_db(cfg)
-
-    clubhouse_manager = ClubhouseManager(
-        clubhouse_file=cfg.user_clubhouse_file,
-        profiles_file=cfg.user_profiles_file,
-        db=db,
-    )
-    try:
-        profile = await clubhouse_manager.set_home_stadium(
-            user_id, body.stadium_key, username=username or user_name
         )
     except ClubhouseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1378,6 +1436,7 @@ async def webapp_clubhouse_assign(body: WebAppClubhouseAssignRequest) -> JSONRes
         db=db,
     )
     collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
+    dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     owned_cards = await collection_manager.get_user_cards(user_id)
 
     try:
@@ -1391,7 +1450,15 @@ async def webapp_clubhouse_assign(body: WebAppClubhouseAssignRequest) -> JSONRes
     except ClubhouseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    return JSONResponse(content={"ok": True, "squad": squad.to_dict()})
+    state = await _clubhouse_state_payload(
+        user_id,
+        clubhouse_manager=clubhouse_manager,
+        dataset_manager=dataset_manager,
+        cfg=cfg,
+        db=db,
+        squad=squad,
+    )
+    return JSONResponse(content=state)
 
 
 @app.post("/api/webapp/clubhouse/remove")
@@ -1406,10 +1473,19 @@ async def webapp_clubhouse_remove(body: WebAppClubhouseCardRequest) -> JSONRespo
         profiles_file=cfg.user_profiles_file,
         db=db,
     )
+    dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     squad = await clubhouse_manager.remove_card(
         user_id, player_name=body.player_name, fmt=body.format
     )
-    return JSONResponse(content={"ok": True, "squad": squad.to_dict()})
+    state = await _clubhouse_state_payload(
+        user_id,
+        clubhouse_manager=clubhouse_manager,
+        dataset_manager=dataset_manager,
+        cfg=cfg,
+        db=db,
+        squad=squad,
+    )
+    return JSONResponse(content=state)
 
 
 @app.post("/api/webapp/clubhouse/clear")
@@ -1424,5 +1500,14 @@ async def webapp_clubhouse_clear(body: WebAppAuthRequest) -> JSONResponse:
         profiles_file=cfg.user_profiles_file,
         db=db,
     )
+    dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
     squad = await clubhouse_manager.clear_squad(user_id)
-    return JSONResponse(content={"ok": True, "squad": squad.to_dict()})
+    state = await _clubhouse_state_payload(
+        user_id,
+        clubhouse_manager=clubhouse_manager,
+        dataset_manager=dataset_manager,
+        cfg=cfg,
+        db=db,
+        squad=squad,
+    )
+    return JSONResponse(content=state)

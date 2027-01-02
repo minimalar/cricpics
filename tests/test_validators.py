@@ -15,6 +15,7 @@ from utils.validators import (
 VALID_CAPTION = """/addplayer
 Name: Virat Kohli
 Format: ODI
+Home Ground: Wankhede
 
 Batting:
 1: 10
@@ -47,6 +48,7 @@ def test_parse_valid_addplayer_caption() -> None:
     parsed = parse_addplayer_caption(VALID_CAPTION)
     assert parsed.name == "Virat Kohli"
     assert parsed.format == "odi"
+    assert parsed.home_ground == "Wankhede"
     assert parsed.bowling_arm == "right-arm"
     assert parsed.batting_positions == {
         "1": 10,
@@ -73,6 +75,7 @@ def test_parse_valid_addplayer_caption() -> None:
 def test_parse_caption_without_command_prefix_and_left_arm_aliases() -> None:
     caption = """Name:   Kuldeep   Yadav
 Format: test
+Home Ground: Eden Gardens
 Batting:
 1: 0
 2: 0
@@ -98,6 +101,7 @@ Fielding: 72"""
     parsed = parse_addplayer_caption(caption)
     assert parsed.name == "Kuldeep Yadav"
     assert parsed.format == "test"
+    assert parsed.home_ground == "Eden Gardens"
     assert parsed.bowling_arm == "left-arm"
     assert parsed.bowling_styles["chinaman"] == 92
     assert parsed.bowling_styles["left-arm orthodox"] == 20
@@ -126,6 +130,7 @@ Wicketkeeping: abc
     assert "Invalid Bowling Arm" in msg
     assert "Missing batting position ratings" in msg
     assert "Missing bowling style ratings" in msg
+    assert "Missing required field: Home Ground" in msg
     assert "Missing required field: Fielding" in msg
 
 

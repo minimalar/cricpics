@@ -12,6 +12,7 @@ _TELEGRAM_TEXT_LIMIT = 4096
 
 ADDPLAYER_TEMPLATE = """Name: Virat Kohli
 Format: ODI
+Home Ground: Chinnaswamy
 
 Batting:
 1: 10
@@ -149,7 +150,7 @@ def format_editplayer_guide() -> str:
         f"<pre>{stats_example}</pre>\n\n"
         "<b>2) Swap image only (send as photo caption, or with stats too):</b>\n"
         f"<pre>{image_example}</pre>\n\n"
-        "<i>Optional fields:</i> <code>New Name</code>, <code>Batting:</code> (1–8), "
+        "<i>Optional fields:</i> <code>New Name</code>, <code>Home Ground</code>, <code>Batting:</code> (1–8), "
         "<code>Bowling Arm</code>, <code>Bowling:</code> (styles), "
         "<code>Wicketkeeping</code>, <code>Fielding</code>."
     )
@@ -202,11 +203,13 @@ def format_inspect_card(
 
     wk = player.get("wicketkeeping", 0)
     fld = player.get("fielding", 0)
+    home_ground = str(player.get("home_ground") or "Wankhede").strip()
     image_url = str(player.get("image", "")).strip()
 
     lines = [
         f"<b>INSPECT: {name}</b>",
         f"<b>FORMAT:</b> {format_label} | <b>ROLE:</b> {role_label}",
+        f"<b>HOME GROUND:</b> {html.escape(home_ground)}",
         "",
         "<b>Batting Ratings (1–8):</b>",
         f"<code>{bat_row1}</code>",

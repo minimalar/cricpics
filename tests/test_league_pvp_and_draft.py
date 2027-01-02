@@ -12,7 +12,7 @@ import pytest
 from config import Settings
 from handlers import CallbackDeduplicator
 from handlers.draft import draft_callback, draft_command, draftduel_command
-from handlers.league import league_callback, league_command
+from handlers.league import league_callback, league_command, tord_callback
 from handlers.pvp import pvp_callback, vs_command
 from handlers.start import (
     ONBOARD_CLUBHOUSE_NAME,
@@ -21,11 +21,12 @@ from handlers.start import (
     start_command,
 )
 from services.admin_manager import AdminManager
-from services.clubhouse_manager import ClubhouseError, ClubhouseManager, STADIUM_CARDS
+from services.clubhouse_manager import ClubhouseError, ClubhouseManager
 from services.collection_manager import CollectionManager
 from services.cricket_engine import (
     detect_team_chemistry,
     draft_slots_to_team_spec,
+    pick_random_match_ground,
     resolve_delivery_outcome,
     simulate_t20_match,
 )
@@ -44,10 +45,12 @@ def _make_card(
     spin: int = 0,
     wk: int = 0,
     fielding: int = 80,
+    home_ground: str = "MCG",
 ) -> dict:
     return {
         "name": name,
         "image": "",
+        "home_ground": home_ground,
         "batting_positions": {
             "1": bat_top,
             "2": bat_top,
@@ -118,6 +121,7 @@ def _build_env(tmp_path: Path) -> SimpleNamespace:
 
     bot = SimpleNamespace(
         send_message=AsyncMock(return_value=SimpleNamespace(message_id=9001)),
+        edit_message_text=AsyncMock(),
         get_chat=AsyncMock(side_effect=Exception("mock offline")),
         get_chat_member=AsyncMock(),
     )
@@ -219,17 +223,31 @@ async def test_onboarding_profanity_uniqueness_and_squad_validation(tmp_path: Pa
     assert st_done != ONBOARD_CLUBHOUSE_NAME
     assert "Royal Strikers" in ok_msg.reply_text.call_args.args[0]
 
-    # Another user cannot steal "royal strikers" case-insensitively
+    # Once set, the SAME user CANNOT rename/change their Clubhouse Name!
+    rename_msg = SimpleNamespace(reply_text=AsyncMock())
+    ctx.args = ["Other", "Kings"]
+    await setclub_command(SimpleNamespace(effective_user=u1, effective_message=rename_msg), ctx)
+    assert "cannot be changed" in rename_msg.reply_text.call_args.args[0]
+
+    # Another user cannot steal "RoyalStrikers" even WITHOUT spaces -> must say "already owned"
     u2 = SimpleNamespace(id=102, username="bob", full_name="Bob")
     dup_msg = SimpleNamespace(reply_text=AsyncMock())
-    ctx.args = ["royal", "strikers"]
+    ctx.args = ["RoyalStrikers"]
     await setclub_command(SimpleNamespace(effective_user=u2, effective_message=dup_msg), ctx)
-    assert "already taken" in dup_msg.reply_text.call_args.args[0]
+    assert "already owned" in dup_msg.reply_text.call_args.args[0]
 
-    # Stadium selection + Squad validation (missing WK & <5 bowlers rejected)
-    await ch.set_home_stadium(u1.id, "chepauk", username="alex")
-    prof = await ch.get_profile(u1.id)
-    assert prof is not None and prof.home_stadium == "chepauk"
+    # Verify match random ground selection reads from players' home_ground fields
+    from services.cricket_engine import build_team_spec_from_squad
+    g_team_a = build_team_spec_from_squad(
+        team_id="ta", team_name="A", owner_id=1, username="a",
+        xi_records=[_make_card("P1", home_ground="Adelaide Oval")], impact_record=None,
+    )
+    g_team_b = build_team_spec_from_squad(
+        team_id="tb", team_name="B", owner_id=2, username="b",
+        xi_records=[_make_card("P2", home_ground="SCG")], impact_record=None,
+    )
+    picked_g = pick_random_match_ground(g_team_a, g_team_b, rng=random.Random(1))
+    assert picked_g in {"Adelaide Oval", "SCG"}
 
     for i in range(12):
         n = f"Bat Only {i}"
@@ -378,15 +396,40 @@ async def test_8_team_league_rules_min_5_humans_one_per_user_and_200_prize(tmp_p
     await league_callback(SimpleNamespace(callback_query=q_4), ctx)
     assert "more than 4" in q_4.answer.call_args.args[0] or "at least 5" in q_4.answer.call_args.args[0]
 
-    # 5th human joins -> now 5/8 (>4) -> Force Start succeeds and completes tournament!
+    # 5th human joins -> now 5/8 (>4) -> Force Start sends DM lineup prep to all 5 humans!
     q_j5 = SimpleNamespace(id="j-5", data=join_cb, from_user=humans[4], answer=AsyncMock(), edit_message_text=AsyncMock())
     await league_callback(SimpleNamespace(callback_query=q_j5), ctx)
 
     q_go = SimpleNamespace(id="f-go", data=force_cb, from_user=humans[0], answer=AsyncMock(), edit_message_text=AsyncMock())
     await league_callback(SimpleNamespace(callback_query=q_go), ctx)
-    assert ctx.bot.send_message.call_count == 2
-    group_post = ctx.bot.send_message.call_args_list[0].kwargs["text"]
-    final_post = ctx.bot.send_message.call_args_list[1].kwargs["text"]
+
+    # Verify DMs were sent to all 5 human managers to edit batting order / subs / confirm
+    assert ctx.bot.send_message.call_count == 5
+    dm_calls = list(ctx.bot.send_message.call_args_list)
+    lid = force_cb.split(":")[1]
+
+    # First human reorders slot #2 -> #1 via DM button!
+    ch_mgr: ClubhouseManager = ctx.bot_data["clubhouse_manager"]
+    before_xi = (await ch_mgr.get_squad(humans[0].id)).starting_xi
+    q_mv = SimpleNamespace(
+        id="tord-mv", data=f"tord:{lid}:mv:1:up", from_user=humans[0],
+        answer=AsyncMock(), edit_message_text=AsyncMock(),
+    )
+    await tord_callback(SimpleNamespace(callback_query=q_mv), ctx)
+    after_xi = (await ch_mgr.get_squad(humans[0].id)).starting_xi
+    assert after_xi[0]["name"] == before_xi[1]["name"]
+
+    # All 5 humans confirm ready in DM -> auto-launches tournament and posts 2 group messages!
+    for idx, h in enumerate(humans):
+        q_rdy = SimpleNamespace(
+            id=f"rdy-{idx}", data=f"tord:{lid}:ready", from_user=h,
+            answer=AsyncMock(), edit_message_text=AsyncMock(),
+        )
+        await tord_callback(SimpleNamespace(callback_query=q_rdy), ctx)
+
+    assert ctx.bot.send_message.call_count == 7
+    group_post = ctx.bot.send_message.call_args_list[5].kwargs["text"]
+    final_post = ctx.bot.send_message.call_args_list[6].kwargs["text"]
     assert "Group A" in group_post and "Group B" in group_post and "NRR" in group_post
     assert "CHAMPIONS:" in final_post
     total_human_bal = sum([await cur.get_balance(h.id) for h in humans])

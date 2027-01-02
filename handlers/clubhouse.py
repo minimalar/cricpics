@@ -24,13 +24,11 @@ from services.clubhouse_manager import (
     MAX_IMPACT_PLAYERS,
     MAX_STARTING_XI,
     MAX_SUBSTITUTES,
-    STADIUM_CARDS,
     ClubhouseError,
     ClubhouseManager,
     ClubhouseSquad,
     SlotType,
     UserProfile,
-    get_stadium_meta,
 )
 from services.collection_manager import CollectionError
 from services.cricket_engine import detect_team_chemistry
@@ -67,11 +65,9 @@ def _format_squad_text(
         if profile and profile.clubhouse_name
         else "<i>Not named (/setclub)</i>"
     )
-    stad = profile.stadium_meta if profile else get_stadium_meta(None)
 
     lines = [
         f"🏟 <b>Clubhouse: {club_label}</b>",
-        f"{stad['icon']} <b>Home Ground:</b> {html.escape(stad['name'])}",
         f"<i>XI ({xi_count}/{MAX_STARTING_XI}) • Impact ({imp_count}/{MAX_IMPACT_PLAYERS}) • Subs ({sub_count}/{MAX_SUBSTITUTES})</i>",
         "",
         f"<b>Starting XI ({xi_count}/{MAX_STARTING_XI}):</b>",
@@ -133,7 +129,6 @@ def _build_squad_keyboard(user_id: int) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("↕ Order XI", callback_data=f"ch:{user_id}:order"),
-                InlineKeyboardButton("🏟️ Home Stadium", callback_data=f"ch:{user_id}:stad"),
             ],
         ]
     )
@@ -285,32 +280,6 @@ async def _show_xi_order_picker(
         pass
 
 
-async def _show_stadium_picker(
-    query: Any, user_id: int, profile: UserProfile | None
-) -> None:
-    current_key = profile.home_stadium if profile else "wankhede"
-    rows: list[list[InlineKeyboardButton]] = []
-    lines = ["<b>🏟️ Select Your Home Stadium Card</b>", "<i>Active in PvP & Home Fixtures:</i>", ""]
-    for key, meta in STADIUM_CARDS.items():
-        mark = "✓ " if key == current_key else ""
-        lines.append(f"{meta['icon']} <b>{html.escape(meta['name'])}</b> — {html.escape(meta['perk'])}")
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    f"{mark}{meta['icon']} {meta['name']}",
-                    callback_data=f"ch:{user_id}:setstad:{key}",
-                )
-            ]
-        )
-    rows.append([InlineKeyboardButton("⬅ Back to Squad", callback_data=f"ch:{user_id}:view")])
-    try:
-        await query.edit_message_text(
-            "\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows)
-        )
-    except BadRequest:
-        pass
-
-
 async def clubhouse_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -332,10 +301,8 @@ async def clubhouse_command(
         if profile and profile.clubhouse_name
         else "<i>Not set (/setclub Name)</i>"
     )
-    stad = profile.stadium_meta if profile else get_stadium_meta(None)
     text = (
-        f"🏛 <b>Welcome to the Clubhouse</b> ({club_label})\n"
-        f"{stad['icon']} Home Ground: <b>{html.escape(stad['name'])}</b>\n\n"
+        f"🏛 <b>Welcome to the Clubhouse</b> ({club_label})\n\n"
         "Choose a sport below to manage your lineup:\n"
         f"• <b>🏏 Cricket:</b> Starting XI ({len(squad.starting_xi)}/{MAX_STARTING_XI}), "
         f"Impact Player ({1 if squad.impact_player else 0}/{MAX_IMPACT_PLAYERS}), "
@@ -417,24 +384,6 @@ async def clubhouse_callback(
             return
         await _show_xi_order_picker(query, clicker.id, squad)
         await query.answer("Order updated!")
-        return
-
-    if action == "stad":
-        profile = await clubhouse_manager.get_profile(clicker.id)
-        await _show_stadium_picker(query, clicker.id, profile)
-        await query.answer()
-        return
-
-    if action == "setstad" and len(parts) == 4:
-        try:
-            profile = await clubhouse_manager.set_home_stadium(
-                clicker.id, parts[3], username=clicker.username or clicker.full_name
-            )
-        except ClubhouseError as exc:
-            await query.answer(str(exc), show_alert=True)
-            return
-        await _show_stadium_picker(query, clicker.id, profile)
-        await query.answer(f"Home ground: {profile.stadium_meta['name']}")
         return
 
     if action == "pick" and len(parts) == 5 and parts[3] in {"xi", "impact", "sub"}:

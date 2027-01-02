@@ -70,8 +70,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
                 needs_club_name = True
             else:
                 text += (
-                    f"\n\n🏟 <b>Clubhouse:</b> {html.escape(profile.clubhouse_name)} "
-                    f"({profile.stadium_meta['icon']} {html.escape(profile.stadium_meta['short'])})"
+                    f"\n\n🏟 <b>Clubhouse:</b> {html.escape(profile.clubhouse_name)}"
                 )
         except Exception as exc:  # pragma: no cover - defensive guard
             logger.debug("Profile lookup skipped during /start: %s", exc)
@@ -80,12 +79,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         if is_private:
             text += (
                 "\n\n🏟 <b>First-Time Setup:</b> Reply with your custom "
-                "<b>Clubhouse Name</b> (3–24 letters, numbers, spaces) or type /cancel to skip."
+                "<b>Clubhouse Name</b> (3–24 letters, numbers, spaces — <i>permanent once set!</i>) or type /cancel to skip."
             )
         else:
             text += (
                 "\n\n🏟 <b>First-Time Setup:</b> Set your unique team identity with "
-                "<code>/setclub Your Team Name</code> before joining leagues!"
+                "<code>/setclub Your Team Name</code> (<i>permanent once set!</i>) before joining leagues!"
             )
 
     await message.reply_text(
@@ -149,25 +148,28 @@ async def onboard_cancel_command(
 async def setclub_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Allow `/setclub <Clubhouse Name>` to register or rename the user's Clubhouse."""
+    """Allow `/setclub <Clubhouse Name>` to register your permanent Clubhouse Name."""
     message = update.effective_message
     user = update.effective_user
     if message is None or user is None:
         return
 
     cm = get_clubhouse_manager(context)
+    profile = await cm.get_profile(user.id)
+    if profile and profile.clubhouse_name:
+        await message.reply_text(
+            f"🔒 <b>Clubhouse Locked:</b> Your Clubhouse name is permanently set to "
+            f"<b>{html.escape(profile.clubhouse_name)}</b> and cannot be changed.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     raw_name = " ".join(context.args).strip() if context.args else ""
     if not raw_name:
-        profile = await cm.get_profile(user.id)
-        current = (
-            html.escape(profile.clubhouse_name)
-            if profile and profile.clubhouse_name
-            else "Not set yet"
-        )
         await message.reply_text(
-            f"🏟 <b>Current Clubhouse:</b> {current}\n\n"
+            "🏟 <b>Current Clubhouse:</b> Not set yet\n\n"
             "Usage: <code>/setclub Royal Strikers</code>\n"
-            "<i>3–24 letters, numbers, and spaces; unique & clean.</i>",
+            "<i>3–24 letters, numbers, and spaces; permanent once set &amp; unique even ignoring spaces.</i>",
             parse_mode=ParseMode.HTML,
         )
         return

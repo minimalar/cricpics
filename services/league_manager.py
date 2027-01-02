@@ -220,7 +220,7 @@ class LeagueManager:
                     """
                     SELECT league_id, chat_id, creator_id, message_id, status, teams, state, created_at, updated_at
                     FROM league_lobbies
-                    WHERE status IN ('open', 'running')
+                    WHERE status IN ('open', 'prep', 'running')
                     ORDER BY created_at DESC
                     """
                 )
@@ -305,7 +305,7 @@ class LeagueManager:
         data = _read_leagues_file(self.leagues_file)
         out: list[LeagueLobby] = []
         for raw in data["leagues"].values():
-            if raw.get("status") in {"open", "running"}:
+            if raw.get("status") in {"open", "prep", "running"}:
                 out.append(
                     LeagueLobby(
                         league_id=raw["league_id"],
@@ -437,7 +437,7 @@ class LeagueManager:
 
     async def mark_running_for_force_start(self, *, league_id: str) -> LeagueLobby:
         lobby = await self.get_league(league_id)
-        if lobby is None or lobby.status != "open":
+        if lobby is None or lobby.status not in {"open", "prep"}:
             raise LeagueError("This league is not open.")
         if lobby.human_count() < MIN_HUMAN_PLAYERS:
             raise LeagueError(
@@ -446,6 +446,45 @@ class LeagueManager:
             )
         lobby.status = "running"
         return await self.save_league(lobby)
+
+    async def begin_prep_phase(self, *, league_id: str) -> LeagueLobby:
+        """Transition lobby to `prep` DM lineup-editing phase (requires >= 5 humans)."""
+        lobby = await self.get_league(league_id)
+        if lobby is None or lobby.status != "open":
+            raise LeagueError("This league is not open.")
+        if lobby.human_count() < MIN_HUMAN_PLAYERS:
+            raise LeagueError(
+                f"Need at least {MIN_HUMAN_PLAYERS} human managers (> 4 players) to start! "
+                f"Currently joined: {lobby.human_count()}/{MAX_LEAGUE_TEAMS}."
+            )
+        lobby.status = "prep"
+        lobby.state = {
+            **dict(lobby.state or {}),
+            "prep": {
+                "confirmed": [],
+                "started_at": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+        return await self.save_league(lobby)
+
+    async def mark_prep_confirmed(
+        self, *, league_id: str, user_id: int
+    ) -> tuple[LeagueLobby, bool]:
+        """Mark `user_id` ready in DM prep phase. Returns `(lobby, all_humans_ready)`."""
+        lobby = await self.get_league(league_id)
+        if lobby is None or lobby.status != "prep":
+            raise LeagueError("Tournament lineup setup is no longer active.")
+        if not lobby.has_user(user_id):
+            raise LeagueError("You are not participating in this tournament.")
+        prep = dict((lobby.state or {}).get("prep") or {})
+        confirmed: list[int] = [int(x) for x in prep.get("confirmed", [])]
+        if user_id not in confirmed:
+            confirmed.append(user_id)
+        prep["confirmed"] = confirmed
+        lobby.state = {**dict(lobby.state or {}), "prep": prep}
+        await self.save_league(lobby)
+        human_ids = {int(t["user_id"]) for t in lobby.teams}
+        return lobby, human_ids.issubset(set(confirmed))
 
     async def run_tournament(
         self,
@@ -470,11 +509,12 @@ class LeagueManager:
         await self.save_league(lobby)
 
         gen = random.Random(seed)
+        datasets = await dataset_manager.read_all_formats()
         team_specs: list[TeamSpec] = []
         for entry in lobby.teams:
             uid = int(entry["user_id"])
             val = await clubhouse_manager.validate_league_squad(
-                uid, dataset_manager=dataset_manager
+                uid, dataset_manager=dataset_manager, datasets=datasets
             )
             profile = val["profile"]
             team_name = (
@@ -482,7 +522,6 @@ class LeagueManager:
                 if profile and profile.clubhouse_name
                 else str(entry.get("clubhouse_name") or f"Club {uid}")
             )
-            stadium_key = profile.stadium_meta["key"] if profile else "wankhede"
             team_specs.append(
                 build_team_spec_from_squad(
                     team_id=f"u_{uid}",
@@ -491,7 +530,6 @@ class LeagueManager:
                     username=entry.get("username"),
                     xi_records=val["xi_records"],
                     impact_record=val["impact_record"],
-                    stadium_key=stadium_key,
                 )
             )
 

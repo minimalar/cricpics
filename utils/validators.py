@@ -39,6 +39,10 @@ _TOP_LEVEL_ALIASES: dict[str, str] = {
     "player name": "name",
     "format": "format",
     "cricket format": "format",
+    "home ground": "home_ground",
+    "homeground": "home_ground",
+    "ground": "home_ground",
+    "stadium": "home_ground",
     "bowling arm": "bowling_arm",
     "arm": "bowling_arm",
     "wicketkeeping": "wicketkeeping",
@@ -97,6 +101,7 @@ class ParsedPlayerInput:
 
     name: str
     format: str
+    home_ground: str
     batting_positions: dict[str, NumericRating]
     bowling_arm: str
     bowling_styles: dict[str, NumericRating]
@@ -108,6 +113,7 @@ class ParsedPlayerInput:
         return {
             "name": self.name,
             "image": image_url,
+            "home_ground": self.home_ground,
             "batting_positions": dict(self.batting_positions),
             "bowling": {
                 "arm": self.bowling_arm,
@@ -125,6 +131,7 @@ class ParsedPlayerPatch:
     name: str
     format: str
     new_name: str | None = None
+    home_ground: str | None = None
     batting_positions: dict[str, NumericRating] = field(default_factory=dict)
     bowling_arm: str | None = None
     bowling_styles: dict[str, NumericRating] = field(default_factory=dict)
@@ -135,6 +142,7 @@ class ParsedPlayerPatch:
     def has_stat_changes(self) -> bool:
         return bool(
             self.new_name is not None
+            or self.home_ground is not None
             or self.batting_positions
             or self.bowling_arm is not None
             or self.bowling_styles
@@ -155,6 +163,10 @@ class ParsedPlayerPatch:
         if self.new_name is not None:
             merged["name"] = self.new_name
             changes.append(f"Name -> {self.new_name}")
+
+        if self.home_ground is not None:
+            merged["home_ground"] = self.home_ground
+            changes.append(f"Home Ground -> {self.home_ground}")
 
         if new_image_url is not None:
             merged["image"] = new_image_url
@@ -233,6 +245,20 @@ def validate_player_name(raw_name: str) -> str:
         raise ValidationError("Player name must be between 2 and 80 characters.")
     if not any(ch.isalpha() for ch in cleaned):
         raise ValidationError("Player name must contain alphabetic characters.")
+    return cleaned
+
+
+def validate_home_ground(raw_ground: str) -> str:
+    """Validate and normalize a player's home ground/stadium name."""
+    if not isinstance(raw_ground, str):
+        raise ValidationError("Home Ground must be text.")
+    if _CONTROL_CHARS_RE.search(raw_ground):
+        raise ValidationError("Home Ground contains invalid control characters.")
+    cleaned = normalize_name(raw_ground)
+    if len(cleaned) < 2 or len(cleaned) > 64:
+        raise ValidationError("Home Ground must be between 2 and 64 characters.")
+    if not any(ch.isalpha() for ch in cleaned):
+        raise ValidationError("Home Ground must contain alphabetic characters.")
     return cleaned
 
 
@@ -387,6 +413,15 @@ def parse_addplayer_caption(caption: str) -> ParsedPlayerInput:
         except ValidationError as exc:
             errors.append(str(exc))
 
+    validated_ground = ""
+    if "home_ground" not in top_fields or not top_fields["home_ground"]:
+        errors.append("Missing required field: Home Ground.")
+    else:
+        try:
+            validated_ground = validate_home_ground(top_fields["home_ground"])
+        except ValidationError as exc:
+            errors.append(str(exc))
+
     validated_arm = ""
     if "bowling_arm" not in top_fields or not top_fields["bowling_arm"]:
         errors.append("Missing required field: Bowling Arm (Right-arm or Left-arm).")
@@ -435,6 +470,7 @@ def parse_addplayer_caption(caption: str) -> ParsedPlayerInput:
     return ParsedPlayerInput(
         name=validated_name,
         format=validated_format,
+        home_ground=validated_ground,
         batting_positions=ordered_batting,
         bowling_arm=validated_arm,
         bowling_styles=ordered_bowling,
@@ -453,6 +489,13 @@ def validate_player_record(record: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(image, str):
         raise ValidationError("Player image URL must be a string.")
     image = image.strip()
+
+    raw_ground = record.get("home_ground")
+    home_ground = (
+        validate_home_ground(str(raw_ground))
+        if raw_ground is not None and str(raw_ground).strip()
+        else "Wankhede"
+    )
 
     raw_batting = record.get("batting_positions")
     if not isinstance(raw_batting, dict):
@@ -492,6 +535,7 @@ def validate_player_record(record: dict[str, Any]) -> dict[str, Any]:
     return {
         "name": name,
         "image": image,
+        "home_ground": home_ground,
         "batting_positions": batting_positions,
         "bowling": {
             "arm": arm,
@@ -663,6 +707,13 @@ def parse_editplayer_caption(text: str) -> ParsedPlayerPatch:
         except ValidationError as exc:
             errors.append(str(exc))
 
+    validated_ground: str | None = None
+    if "home_ground" in top_fields:
+        try:
+            validated_ground = validate_home_ground(top_fields["home_ground"])
+        except ValidationError as exc:
+            errors.append(str(exc))
+
     validated_wk: NumericRating | None = None
     if "wicketkeeping" in top_fields:
         try:
@@ -684,6 +735,7 @@ def parse_editplayer_caption(text: str) -> ParsedPlayerPatch:
         name=validated_name,
         format=validated_format,
         new_name=validated_new_name,
+        home_ground=validated_ground,
         batting_positions=batting,
         bowling_arm=validated_arm,
         bowling_styles=bowling,
