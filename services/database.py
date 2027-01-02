@@ -204,6 +204,49 @@ CREATE TABLE IF NOT EXISTS user_clubhouse (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (user_id, sport)
 );
+
+CREATE TABLE IF NOT EXISTS user_profiles (
+    user_id BIGINT PRIMARY KEY,
+    username VARCHAR(120),
+    clubhouse_name VARCHAR(48),
+    home_stadium VARCHAR(48) NOT NULL DEFAULT 'wankhede',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_profiles_clubhouse_unique
+    ON user_profiles (LOWER(TRIM(clubhouse_name)))
+    WHERE clubhouse_name IS NOT NULL AND TRIM(clubhouse_name) <> '';
+
+CREATE TABLE IF NOT EXISTS league_lobbies (
+    league_id VARCHAR(48) PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    creator_id BIGINT NOT NULL,
+    message_id BIGINT,
+    status VARCHAR(24) NOT NULL DEFAULT 'open',
+    teams JSONB NOT NULL DEFAULT '[]'::jsonb,
+    state JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_league_lobbies_chat_status
+    ON league_lobbies (chat_id, status, updated_at);
+
+CREATE TABLE IF NOT EXISTS pvp_matches (
+    match_id VARCHAR(48) PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    message_id BIGINT,
+    phase VARCHAR(32) NOT NULL,
+    state JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS draft_sessions (
+    draft_id VARCHAR(48) PRIMARY KEY,
+    owner_id BIGINT NOT NULL,
+    mode VARCHAR(24) NOT NULL DEFAULT 'solo',
+    status VARCHAR(24) NOT NULL DEFAULT 'drafting',
+    state JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 """
 
 

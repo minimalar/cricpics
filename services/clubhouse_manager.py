@@ -1,4 +1,4 @@
-"""Clubhouse squad manager (Cricket: up to 11 Starting XI + 1 Impact Player + 3 Substitutes)."""
+"""Clubhouse squad manager (Cricket: 11 Starting XI + 1 Impact + 4 Subs = 16 cards) & profiles."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,18 +21,162 @@ from utils.validators import canonical_name_key, normalize_format, normalize_nam
 
 if TYPE_CHECKING:
     from services.database import PostgresDatabase
+    from services.dataset_manager import DatasetManager
 
 logger = logging.getLogger(__name__)
 
 MAX_STARTING_XI = 11
 MAX_IMPACT_PLAYERS = 1
-MAX_SUBSTITUTES = 3
+MAX_SUBSTITUTES = 4
+MIN_CLUBHOUSE_NAME_LEN = 3
+MAX_CLUBHOUSE_NAME_LEN = 24
+
+MIN_WK_RATING_FOR_LEAGUE = 60
+MIN_BOWL_RATING_FOR_LEAGUE = 40
+MIN_BOWLERS_IN_XI = 5
 
 SlotType = Literal["xi", "impact", "sub"]
+
+DEFAULT_STADIUM_KEY = "wankhede"
+
+STADIUM_CARDS: dict[str, dict[str, Any]] = {
+    "wankhede": {
+        "key": "wankhede",
+        "name": "Wankhede Flat Track",
+        "short": "Wankhede",
+        "icon": "🏟️",
+        "perk": "Flat Deck: Boosts Batters by +15%",
+        "bat_mult": 1.15,
+        "pace_mult": 0.96,
+        "spin_mult": 0.95,
+    },
+    "chepauk": {
+        "key": "chepauk",
+        "name": "Chepauk Dustbowl",
+        "short": "Chepauk",
+        "icon": "🌀",
+        "perk": "Turning Track: Boosts Spinners by +15%",
+        "bat_mult": 0.95,
+        "pace_mult": 0.98,
+        "spin_mult": 1.15,
+    },
+    "perth": {
+        "key": "perth",
+        "name": "Perth Pace Arena",
+        "short": "Perth",
+        "icon": "⚡",
+        "perk": "Bounce & Carry: Boosts Pace Bowlers by +15%",
+        "bat_mult": 0.96,
+        "pace_mult": 1.15,
+        "spin_mult": 0.92,
+    },
+    "chinnaswamy": {
+        "key": "chinnaswamy",
+        "name": "Chinnaswamy Belter",
+        "short": "Chinnaswamy",
+        "icon": "💥",
+        "perk": "Short Boundaries: Boosts Powerplay & Lofted Hitting (+15% Batters)",
+        "bat_mult": 1.15,
+        "pace_mult": 0.94,
+        "spin_mult": 0.94,
+    },
+    "lords": {
+        "key": "lords",
+        "name": "Lord's Slope",
+        "short": "Lord's",
+        "icon": "🎯",
+        "perk": "Seam & Control: Balanced +10% All-Round Discipline",
+        "bat_mult": 1.05,
+        "pace_mult": 1.10,
+        "spin_mult": 1.05,
+    },
+}
+
+_PROFANITY_TOKENS = frozenset(
+    {
+        "fuck",
+        "fucker",
+        "fucking",
+        "shit",
+        "bitch",
+        "asshole",
+        "bastard",
+        "cunt",
+        "dick",
+        "cock",
+        "pussy",
+        "whore",
+        "slut",
+        "nigger",
+        "nigga",
+        "faggot",
+        "motherfucker",
+        "madarchod",
+        "behenchod",
+        "bhenchod",
+        "chutiya",
+        "randi",
+        "gandu",
+        "porn",
+        "xxx",
+        "rape",
+        "penis",
+        "vagina",
+    }
+)
+_PROFANITY_SUBSTRINGS = (
+    "fuck",
+    "bitch",
+    "cunt",
+    "nigger",
+    "nigga",
+    "faggot",
+    "motherfucker",
+    "madarchod",
+    "behenchod",
+    "chutiya",
+    "asshole",
+)
 
 
 class ClubhouseError(RuntimeError):
     """Raised on Clubhouse squad persistence or validation failures."""
+
+
+def validate_clubhouse_name(raw_name: str) -> str:
+    """Validate and normalize a Clubhouse name (3-24 alnum+spaces, profanity-filtered)."""
+    cleaned = " ".join(str(raw_name or "").strip().split())
+    if not cleaned:
+        raise ClubhouseError("Clubhouse name cannot be empty.")
+    if len(cleaned) < MIN_CLUBHOUSE_NAME_LEN or len(cleaned) > MAX_CLUBHOUSE_NAME_LEN:
+        raise ClubhouseError(
+            f"Clubhouse name must be {MIN_CLUBHOUSE_NAME_LEN}-{MAX_CLUBHOUSE_NAME_LEN} characters long."
+        )
+    if not re.fullmatch(r"[A-Za-z0-9 ]+", cleaned):
+        raise ClubhouseError(
+            "Clubhouse name can contain only letters, numbers, and spaces."
+        )
+
+    lowered = cleaned.casefold()
+    tokens = lowered.split()
+    compact = lowered.replace(" ", "")
+    for token in tokens:
+        if token in _PROFANITY_TOKENS:
+            raise ClubhouseError(
+                "Please choose an appropriate Clubhouse name without offensive words."
+            )
+    for bad in _PROFANITY_SUBSTRINGS:
+        if bad in compact:
+            raise ClubhouseError(
+                "Please choose an appropriate Clubhouse name without offensive words."
+            )
+    return cleaned
+
+
+def get_stadium_meta(stadium_key: str | None) -> dict[str, Any]:
+    """Return stadium metadata safely, defaulting to Wankhede."""
+    key = str(stadium_key or DEFAULT_STADIUM_KEY).strip().casefold()
+    return STADIUM_CARDS.get(key, STADIUM_CARDS[DEFAULT_STADIUM_KEY])
 
 
 def _read_clubhouse_file(path: Path) -> dict[str, Any]:
@@ -55,9 +200,55 @@ def _read_clubhouse_file(path: Path) -> dict[str, Any]:
     return data
 
 
+def _read_profiles_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"profiles": {}}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ClubhouseError(f"Unable to read user profiles store '{path.name}': {exc}") from exc
+
+    if not raw.strip():
+        return {"profiles": {}}
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ClubhouseError(f"Corrupted JSON in '{path.name}': {exc}") from exc
+
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+        return {"profiles": {}}
+    return data
+
+
+@dataclass
+class UserProfile:
+    """Persistent manager identity: custom Clubhouse Name + Home Stadium Card."""
+
+    user_id: int
+    username: str | None = None
+    clubhouse_name: str | None = None
+    home_stadium: str = DEFAULT_STADIUM_KEY
+    updated_at: str | None = None
+
+    @property
+    def stadium_meta(self) -> dict[str, Any]:
+        return get_stadium_meta(self.home_stadium)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "user_id": self.user_id,
+            "username": self.username,
+            "clubhouse_name": self.clubhouse_name,
+            "home_stadium": self.stadium_meta["key"],
+            "stadium": self.stadium_meta,
+            "updated_at": self.updated_at,
+        }
+
+
 @dataclass
 class ClubhouseSquad:
-    """User's Cricket Clubhouse roster (11 XI + 1 Impact Player + 3 Subs)."""
+    """User's Cricket Clubhouse roster (11 XI + 1 Impact Player + 4 Subs = 16 cards)."""
 
     user_id: int
     sport: str = "cricket"
@@ -125,26 +316,239 @@ def _clean_card_entry(raw: Any) -> dict[str, str] | None:
 
 
 class ClubhouseManager:
-    """Manages persistent Cricket Clubhouse squads (11 XI + 1 Impact + 3 Substitutes)."""
+    """Manages Cricket Clubhouse squads (11 XI + 1 Impact + 4 Subs) and manager profiles."""
 
     def __init__(
         self,
         *,
         clubhouse_file: Path | None = None,
+        profiles_file: Path | None = None,
         db: PostgresDatabase | None = None,
     ) -> None:
         self.db = db
         self.clubhouse_file = (clubhouse_file or settings.user_clubhouse_file).resolve()
+        self.profiles_file = (profiles_file or settings.user_profiles_file).resolve()
         self._lock = asyncio.Lock()
 
     def ensure_initialized(self) -> None:
-        """Ensure PostgreSQL tables exist or create local `user_clubhouse.json`."""
+        """Ensure PostgreSQL tables exist or create local JSON stores."""
         if self.db is not None:
             self.db.ensure_schema()
             return
         self.clubhouse_file.parent.mkdir(parents=True, exist_ok=True)
         if not self.clubhouse_file.exists():
             write_json_atomic(self.clubhouse_file, {"squads": {}})
+        self.profiles_file.parent.mkdir(parents=True, exist_ok=True)
+        if not self.profiles_file.exists():
+            write_json_atomic(self.profiles_file, {"profiles": {}})
+
+    # --- Profile management (Clubhouse Name + Home Stadium Card) ---
+
+    def _pg_get_profile(self, user_id: int) -> UserProfile | None:
+        assert self.db is not None
+        try:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT user_id, username, clubhouse_name, home_stadium, updated_at
+                        FROM user_profiles
+                        WHERE user_id = %s
+                        """,
+                        (user_id,),
+                    )
+                    row = cur.fetchone()
+            if row is None:
+                return None
+            return UserProfile(
+                user_id=int(row[0]),
+                username=row[1],
+                clubhouse_name=row[2],
+                home_stadium=get_stadium_meta(row[3])["key"],
+                updated_at=row[4].isoformat() if row[4] else None,
+            )
+        except psycopg.Error as exc:
+            raise ClubhouseError(f"Failed loading user profile: {exc}") from exc
+
+    async def get_profile(self, user_id: int) -> UserProfile | None:
+        """Fetch manager profile (`clubhouse_name`, `home_stadium`) or None if uninitialized."""
+        if self.db is not None:
+            return await asyncio.to_thread(self._pg_get_profile, user_id)
+
+        async with self._lock:
+            data = _read_profiles_file(self.profiles_file)
+            raw = data["profiles"].get(str(user_id))
+            if not isinstance(raw, dict):
+                return None
+            return UserProfile(
+                user_id=user_id,
+                username=raw.get("username"),
+                clubhouse_name=raw.get("clubhouse_name"),
+                home_stadium=get_stadium_meta(raw.get("home_stadium"))["key"],
+                updated_at=raw.get("updated_at"),
+            )
+
+    def _pg_set_clubhouse_name(
+        self, user_id: int, clubhouse_name: str, username: str | None
+    ) -> UserProfile:
+        assert self.db is not None
+        try:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT user_id FROM user_profiles
+                        WHERE LOWER(TRIM(clubhouse_name)) = LOWER(%s)
+                          AND user_id <> %s
+                        LIMIT 1
+                        """,
+                        (clubhouse_name, user_id),
+                    )
+                    if cur.fetchone() is not None:
+                        raise ClubhouseError(
+                            f"Clubhouse name '{clubhouse_name}' is already taken! Pick another name."
+                        )
+                    cur.execute(
+                        """
+                        INSERT INTO user_profiles (
+                            user_id, username, clubhouse_name, home_stadium, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, NOW())
+                        ON CONFLICT (user_id) DO UPDATE SET
+                            username = COALESCE(EXCLUDED.username, user_profiles.username),
+                            clubhouse_name = EXCLUDED.clubhouse_name,
+                            updated_at = NOW()
+                        RETURNING user_id, username, clubhouse_name, home_stadium, updated_at
+                        """,
+                        (user_id, username, clubhouse_name, DEFAULT_STADIUM_KEY),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            return UserProfile(
+                user_id=int(row[0]),
+                username=row[1],
+                clubhouse_name=row[2],
+                home_stadium=get_stadium_meta(row[3])["key"],
+                updated_at=row[4].isoformat() if row[4] else None,
+            )
+        except ClubhouseError:
+            raise
+        except psycopg.Error as exc:
+            raise ClubhouseError(f"Failed saving Clubhouse name: {exc}") from exc
+
+    async def set_clubhouse_name(
+        self,
+        user_id: int,
+        clubhouse_name: str,
+        *,
+        username: str | None = None,
+    ) -> UserProfile:
+        """Validate, check uniqueness, and store custom Clubhouse Name."""
+        cleaned = validate_clubhouse_name(clubhouse_name)
+        if self.db is not None:
+            return await asyncio.to_thread(
+                self._pg_set_clubhouse_name, user_id, cleaned, username
+            )
+
+        async with self._lock:
+            data = _read_profiles_file(self.profiles_file)
+            for uid_str, entry in data["profiles"].items():
+                if int(uid_str) != user_id and isinstance(entry, dict):
+                    existing = str(entry.get("clubhouse_name") or "").strip().casefold()
+                    if existing and existing == cleaned.casefold():
+                        raise ClubhouseError(
+                            f"Clubhouse name '{cleaned}' is already taken! Pick another name."
+                        )
+            existing_entry = data["profiles"].get(str(user_id))
+            stadium = (
+                get_stadium_meta(existing_entry.get("home_stadium"))["key"]
+                if isinstance(existing_entry, dict)
+                else DEFAULT_STADIUM_KEY
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            prev_user = (
+                existing_entry.get("username") if isinstance(existing_entry, dict) else None
+            )
+            record = {
+                "user_id": user_id,
+                "username": username or prev_user,
+                "clubhouse_name": cleaned,
+                "home_stadium": stadium,
+                "updated_at": now_iso,
+            }
+            data["profiles"][str(user_id)] = record
+            write_json_atomic(self.profiles_file, data)
+            return UserProfile(**record)
+
+    def _pg_set_home_stadium(
+        self, user_id: int, stadium_key: str, username: str | None
+    ) -> UserProfile:
+        assert self.db is not None
+        try:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO user_profiles (
+                            user_id, username, home_stadium, updated_at
+                        )
+                        VALUES (%s, %s, %s, NOW())
+                        ON CONFLICT (user_id) DO UPDATE SET
+                            username = COALESCE(EXCLUDED.username, user_profiles.username),
+                            home_stadium = EXCLUDED.home_stadium,
+                            updated_at = NOW()
+                        RETURNING user_id, username, clubhouse_name, home_stadium, updated_at
+                        """,
+                        (user_id, username, stadium_key),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            return UserProfile(
+                user_id=int(row[0]),
+                username=row[1],
+                clubhouse_name=row[2],
+                home_stadium=get_stadium_meta(row[3])["key"],
+                updated_at=row[4].isoformat() if row[4] else None,
+            )
+        except psycopg.Error as exc:
+            raise ClubhouseError(f"Failed setting home stadium: {exc}") from exc
+
+    async def set_home_stadium(
+        self,
+        user_id: int,
+        stadium_key: str,
+        *,
+        username: str | None = None,
+    ) -> UserProfile:
+        """Equip one of `STADIUM_CARDS` as the manager's Home Ground Card."""
+        clean_key = str(stadium_key or "").strip().casefold()
+        if clean_key not in STADIUM_CARDS:
+            valid = ", ".join(STADIUM_CARDS)
+            raise ClubhouseError(f"Unknown stadium card '{stadium_key}'. Valid: {valid}")
+
+        if self.db is not None:
+            return await asyncio.to_thread(
+                self._pg_set_home_stadium, user_id, clean_key, username
+            )
+
+        async with self._lock:
+            data = _read_profiles_file(self.profiles_file)
+            existing = data["profiles"].get(str(user_id))
+            now_iso = datetime.now(timezone.utc).isoformat()
+            prev_user = existing.get("username") if isinstance(existing, dict) else None
+            club_name = (
+                existing.get("clubhouse_name") if isinstance(existing, dict) else None
+            )
+            record = {
+                "user_id": user_id,
+                "username": username or prev_user,
+                "clubhouse_name": club_name,
+                "home_stadium": clean_key,
+                "updated_at": now_iso,
+            }
+            data["profiles"][str(user_id)] = record
+            write_json_atomic(self.profiles_file, data)
+            return UserProfile(**record)
 
     def _pg_get_squad(self, user_id: int, sport: str) -> ClubhouseSquad:
         assert self.db is not None
@@ -366,3 +770,97 @@ class ClubhouseManager:
         """Clear all cards from `user_id`'s Clubhouse squad."""
         clean_sport = sport.strip().casefold() or "cricket"
         return await self.save_squad(ClubhouseSquad(user_id=user_id, sport=clean_sport))
+
+    async def move_xi_slot(
+        self,
+        user_id: int,
+        *,
+        from_index: int,
+        direction: Literal["up", "down"],
+        sport: str = "cricket",
+    ) -> ClubhouseSquad:
+        """Reorder a Starting XI player up or down in the batting order (0-indexed)."""
+        squad = await self.get_squad(user_id, sport=sport)
+        if not squad.starting_xi:
+            raise ClubhouseError("Starting XI is empty.")
+        if from_index < 0 or from_index >= len(squad.starting_xi):
+            raise ClubhouseError("Invalid Starting XI slot index.")
+        to_index = from_index - 1 if direction == "up" else from_index + 1
+        if to_index < 0 or to_index >= len(squad.starting_xi):
+            return squad
+        squad.starting_xi[from_index], squad.starting_xi[to_index] = (
+            squad.starting_xi[to_index],
+            squad.starting_xi[from_index],
+        )
+        return await self.save_squad(squad)
+
+    async def validate_league_squad(
+        self,
+        user_id: int,
+        *,
+        dataset_manager: DatasetManager,
+        sport: str = "cricket",
+    ) -> dict[str, Any]:
+        """Validate manager profile + 11 XI + Impact + >=1 WK + >=5 Bowlers (hiding raw stats)."""
+        profile = await self.get_profile(user_id)
+        squad = await self.get_squad(user_id, sport=sport)
+        errors: list[str] = []
+
+        if profile is None or not profile.clubhouse_name:
+            errors.append(
+                "Set your custom Clubhouse Name first using /start or /setclub <name>."
+            )
+        if len(squad.starting_xi) < MAX_STARTING_XI:
+            errors.append(
+                f"Starting XI needs {MAX_STARTING_XI} distinct cards ({len(squad.starting_xi)}/{MAX_STARTING_XI})."
+            )
+        if squad.impact_player is None:
+            errors.append("Designate 1 Impact Player in your Clubhouse before entering.")
+
+        xi_records: list[dict[str, Any]] = []
+        wk_count = 0
+        bowler_count = 0
+        for item in squad.starting_xi:
+            rec = await dataset_manager.get_player(item["format"], item["name"])
+            if rec is None:
+                errors.append(
+                    f"Card {item['name']} ({item['format'].upper()}) was not found in the database."
+                )
+                continue
+            xi_records.append({**rec, "format": item["format"]})
+            if float(rec.get("wicketkeeping", 0)) >= MIN_WK_RATING_FOR_LEAGUE:
+                wk_count += 1
+            styles = (rec.get("bowling") or {}).get("styles") or {}
+            if max((float(v) for v in styles.values()), default=0.0) >= MIN_BOWL_RATING_FOR_LEAGUE:
+                bowler_count += 1
+
+        impact_record: dict[str, Any] | None = None
+        if squad.impact_player is not None:
+            imp_rec = await dataset_manager.get_player(
+                squad.impact_player["format"], squad.impact_player["name"]
+            )
+            if imp_rec is None:
+                errors.append(
+                    f"Impact card {squad.impact_player['name']} ({squad.impact_player['format'].upper()}) was not found."
+                )
+            else:
+                impact_record = {**imp_rec, "format": squad.impact_player["format"]}
+
+        if len(squad.starting_xi) == MAX_STARTING_XI:
+            if wk_count < 1:
+                errors.append(
+                    "Starting XI must include at least 1 capable Wicketkeeper."
+                )
+            if bowler_count < MIN_BOWLERS_IN_XI:
+                errors.append(
+                    f"Starting XI must include at least {MIN_BOWLERS_IN_XI} players capable of bowling (currently {bowler_count})."
+                )
+
+        return {
+            "valid": len(errors) == 0,
+            "errors": errors,
+            "profile": profile,
+            "squad": squad,
+            "xi_records": xi_records,
+            "impact_record": impact_record,
+        }

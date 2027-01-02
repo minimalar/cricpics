@@ -1,0 +1,551 @@
+"""Tests for Clubhouse onboarding, 8-team League, 1v1 PvP, and Blind Draft modes."""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from config import Settings
+from handlers import CallbackDeduplicator
+from handlers.draft import draft_callback, draft_command, draftduel_command
+from handlers.league import league_callback, league_command
+from handlers.pvp import pvp_callback, vs_command
+from handlers.start import (
+    ONBOARD_CLUBHOUSE_NAME,
+    onboard_clubhouse_name_handler,
+    setclub_command,
+    start_command,
+)
+from services.admin_manager import AdminManager
+from services.clubhouse_manager import ClubhouseError, ClubhouseManager, STADIUM_CARDS
+from services.collection_manager import CollectionManager
+from services.cricket_engine import (
+    detect_team_chemistry,
+    draft_slots_to_team_spec,
+    resolve_delivery_outcome,
+    simulate_t20_match,
+)
+from services.currency_manager import CurrencyManager
+from services.dataset_manager import DatasetManager
+from services.league_manager import LeagueManager
+from services.pvp_draft_manager import DRAFT_SLOT_ORDER, DraftManager, PvPManager
+
+
+def _make_card(
+    name: str,
+    *,
+    bat_top: int = 80,
+    bat_tail: int = 25,
+    pace: int = 0,
+    spin: int = 0,
+    wk: int = 0,
+    fielding: int = 80,
+) -> dict:
+    return {
+        "name": name,
+        "image": "",
+        "batting_positions": {
+            "1": bat_top,
+            "2": bat_top,
+            "3": bat_top,
+            "4": max(15, bat_top - 5),
+            "5": max(15, bat_top - 10),
+            "6": max(15, bat_top - 15),
+            "7": bat_tail,
+            "8": bat_tail,
+        },
+        "bowling": {
+            "arm": "right-arm",
+            "styles": {
+                "fast": pace,
+                "fast-medium": 0,
+                "medium": 0,
+                "medium-fast": 0,
+                "off-spin": spin,
+                "leg-spin": 0,
+                "left-arm orthodox": 0,
+                "chinaman": 0,
+            },
+        },
+        "wicketkeeping": wk,
+        "fielding": fielding,
+    }
+
+
+def _build_env(tmp_path: Path) -> SimpleNamespace:
+    datasets_dir = tmp_path / "datasets"
+    datasets_dir.mkdir(parents=True, exist_ok=True)
+    cfg = Settings(
+        telegram_bot_token="123456:TESTTOKEN",
+        owner_id=7074080974,
+        admins_file=tmp_path / "admins.json",
+        user_cards_file=tmp_path / "user_cards.json",
+        user_balances_file=tmp_path / "user_balances.json",
+        market_file=tmp_path / "daily_market.json",
+        auctions_file=tmp_path / "auctions.json",
+        user_clubhouse_file=tmp_path / "user_clubhouse.json",
+        user_profiles_file=tmp_path / "user_profiles.json",
+        leagues_file=tmp_path / "league_lobbies.json",
+        pvp_matches_file=tmp_path / "pvp_matches.json",
+        draft_sessions_file=tmp_path / "draft_sessions.json",
+        datasets_dir=datasets_dir,
+        webapp_url="",
+        database_url="",
+    )
+    dm = DatasetManager(datasets_dir=cfg.datasets_dir)
+    dm.ensure_datasets_exist()
+    am = AdminManager(owner_id=cfg.owner_id, admins_file=cfg.admins_file)
+    am.ensure_initialized()
+    col = CollectionManager(cards_file=cfg.user_cards_file)
+    col.ensure_initialized()
+    cur = CurrencyManager(balances_file=cfg.user_balances_file)
+    cur.ensure_initialized()
+    ch = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+    )
+    ch.ensure_initialized()
+    lm = LeagueManager(leagues_file=cfg.leagues_file)
+    lm.ensure_initialized()
+    pvp = PvPManager(pvp_file=cfg.pvp_matches_file)
+    pvp.ensure_initialized()
+    draft = DraftManager(drafts_file=cfg.draft_sessions_file)
+    draft.ensure_initialized()
+
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=9001)),
+        get_chat=AsyncMock(side_effect=Exception("mock offline")),
+        get_chat_member=AsyncMock(),
+    )
+    return SimpleNamespace(
+        bot=bot,
+        args=[],
+        job_queue=None,
+        bot_data={
+            "settings": cfg,
+            "dataset_manager": dm,
+            "admin_manager": am,
+            "collection_manager": col,
+            "currency_manager": cur,
+            "clubhouse_manager": ch,
+            "league_manager": lm,
+            "pvp_manager": pvp,
+            "draft_manager": draft,
+            "callback_dedup": CallbackDeduplicator(),
+        },
+    )
+
+
+async def _seed_standard_roster(ctx: SimpleNamespace) -> list[tuple[str, str]]:
+    """Seed 16 varied players (WK, Batters, Pace, Spin) across formats."""
+    dm: DatasetManager = ctx.bot_data["dataset_manager"]
+    specs = [
+        ("Opener Alpha", "t20", 90, 20, 0, 0, 0),
+        ("Opener Beta", "t20", 88, 20, 0, 0, 0),
+        ("Anchor Gamma", "odi", 86, 25, 0, 0, 0),
+        ("Keeper Delta", "t20", 82, 30, 0, 0, 88),
+        ("AllRound Pace1", "ipl", 78, 55, 76, 0, 0),
+        ("AllRound Spin1", "t20", 75, 50, 0, 74, 0),
+        ("Finisher Zeta", "ipl", 76, 65, 45, 0, 0),
+        ("Pace Spearhead1", "odi", 35, 35, 92, 0, 0),
+        ("Pace Spearhead2", "test", 30, 30, 90, 0, 0),
+        ("Spin Wizard1", "ipl", 28, 28, 0, 89, 0),
+        ("Spin Wizard2", "t20", 25, 25, 0, 86, 0),
+        ("Impact Crusher", "t20", 92, 85, 82, 0, 0),
+        ("Reserve One", "odi", 72, 40, 50, 0, 0),
+        ("Reserve Two", "test", 70, 40, 0, 50, 0),
+        ("Reserve Three", "ipl", 68, 40, 60, 0, 0),
+        ("Reserve Four", "t20", 65, 40, 0, 60, 0),
+    ]
+    cards = []
+    for name, fmt, btop, btail, pace, spin, wk in specs:
+        await dm.add_player(
+            fmt,
+            _make_card(name, bat_top=btop, bat_tail=btail, pace=pace, spin=spin, wk=wk),
+        )
+        cards.append((name, fmt))
+    return cards
+
+
+async def _give_valid_league_clubhouse(
+    ctx: SimpleNamespace, user_id: int, username: str, club_name: str, cards: list[tuple[str, str]]
+) -> None:
+    col: CollectionManager = ctx.bot_data["collection_manager"]
+    ch: ClubhouseManager = ctx.bot_data["clubhouse_manager"]
+    for name, fmt in cards:
+        await col.grant_card(user_id, name, fmt, username=username)
+    owned = await col.get_user_cards(user_id)
+    await ch.set_clubhouse_name(user_id, club_name, username=username)
+    for name, fmt in cards[:11]:
+        await ch.assign_card(user_id, slot_type="xi", player_name=name, fmt=fmt, owned_cards=owned)
+    await ch.assign_card(user_id, slot_type="impact", player_name=cards[11][0], fmt=cards[11][1], owned_cards=owned)
+    for name, fmt in cards[12:16]:
+        await ch.assign_card(user_id, slot_type="sub", player_name=name, fmt=fmt, owned_cards=owned)
+
+
+@pytest.mark.asyncio
+async def test_onboarding_profanity_uniqueness_and_squad_validation(tmp_path: Path) -> None:
+    ctx = _build_env(tmp_path)
+    ch: ClubhouseManager = ctx.bot_data["clubhouse_manager"]
+    dm: DatasetManager = ctx.bot_data["dataset_manager"]
+    col: CollectionManager = ctx.bot_data["collection_manager"]
+
+    u1 = SimpleNamespace(id=101, username="alex", full_name="Alex")
+    msg1 = SimpleNamespace(reply_text=AsyncMock())
+    state = await start_command(
+        SimpleNamespace(effective_user=u1, effective_chat=SimpleNamespace(id=101, type="private"), effective_message=msg1),
+        ctx,
+    )
+    assert state == ONBOARD_CLUBHOUSE_NAME
+    assert "Clubhouse Name" in msg1.reply_text.call_args.args[0]
+
+    # Reject short, symbol-containing, and profane names
+    for bad in ("ab", "Bad!Club#", "Fuck Strikers"):
+        bad_msg = SimpleNamespace(text=bad, reply_text=AsyncMock())
+        st = await onboard_clubhouse_name_handler(
+            SimpleNamespace(effective_user=u1, effective_message=bad_msg), ctx
+        )
+        assert st == ONBOARD_CLUBHOUSE_NAME
+        assert "❌" in bad_msg.reply_text.call_args.args[0]
+
+    ok_msg = SimpleNamespace(text="Royal Strikers", reply_text=AsyncMock())
+    st_done = await onboard_clubhouse_name_handler(
+        SimpleNamespace(effective_user=u1, effective_message=ok_msg), ctx
+    )
+    assert st_done != ONBOARD_CLUBHOUSE_NAME
+    assert "Royal Strikers" in ok_msg.reply_text.call_args.args[0]
+
+    # Another user cannot steal "royal strikers" case-insensitively
+    u2 = SimpleNamespace(id=102, username="bob", full_name="Bob")
+    dup_msg = SimpleNamespace(reply_text=AsyncMock())
+    ctx.args = ["royal", "strikers"]
+    await setclub_command(SimpleNamespace(effective_user=u2, effective_message=dup_msg), ctx)
+    assert "already taken" in dup_msg.reply_text.call_args.args[0]
+
+    # Stadium selection + Squad validation (missing WK & <5 bowlers rejected)
+    await ch.set_home_stadium(u1.id, "chepauk", username="alex")
+    prof = await ch.get_profile(u1.id)
+    assert prof is not None and prof.home_stadium == "chepauk"
+
+    for i in range(12):
+        n = f"Bat Only {i}"
+        await dm.add_player("t20", _make_card(n, bat_top=80, pace=0, spin=0, wk=0))
+        await col.grant_card(u1.id, n, "t20")
+    owned = await col.get_user_cards(u1.id)
+    for i in range(11):
+        await ch.assign_card(u1.id, slot_type="xi", player_name=f"Bat Only {i}", fmt="t20", owned_cards=owned)
+    await ch.assign_card(u1.id, slot_type="impact", player_name="Bat Only 11", fmt="t20", owned_cards=owned)
+    val_bad = await ch.validate_league_squad(u1.id, dataset_manager=dm)
+    assert not val_bad["valid"]
+    assert any("Wicketkeeper" in e for e in val_bad["errors"])
+    assert any("bowlers" in e.casefold() or "bowling" in e.casefold() for e in val_bad["errors"])
+    # Privacy check: never expose numbers 60 or 40 in validation error strings
+    assert not any("60" in e or "40" in e for e in val_bad["errors"])
+
+
+@pytest.mark.asyncio
+async def test_cricket_engine_impact_sub_chemistry_and_draft_penalties(tmp_path: Path) -> None:
+    ctx = _build_env(tmp_path)
+    cards = await _seed_standard_roster(ctx)
+    dm: DatasetManager = ctx.bot_data["dataset_manager"]
+    all_by_fmt = await dm.read_all_formats()
+    lookup = {}
+    for fmt, lst in all_by_fmt.items():
+        for rec in lst:
+            lookup[(rec["name"].casefold(), fmt)] = {**rec, "format": fmt}
+
+    xi_records = [lookup[(n.casefold(), f)] for n, f in cards[:11]]
+    chem = detect_team_chemistry(xi_records)
+    assert any("Opening Tandem" in p for p in chem["perks"])
+
+    # Draft penalty test: non-keeper in WK + spin bowler placed in PACE slot!
+    # Cards list: Keeper Delta is WK, Spin Wizard1 is non-pace, Pace Spearhead1 is non-spin.
+    slots = {
+        "1": {"name": cards[0][0], "format": cards[0][1]},
+        "2": {"name": cards[1][0], "format": cards[1][1]},
+        "3": {"name": cards[2][0], "format": cards[2][1]},
+        "4": {"name": cards[4][0], "format": cards[4][1]},
+        "5": {"name": cards[5][0], "format": cards[5][1]},
+        "6": {"name": cards[6][0], "format": cards[6][1]},
+        "7": {"name": cards[12][0], "format": cards[12][1]},
+        "8": {"name": cards[13][0], "format": cards[13][1]},
+        "WK": {"name": cards[0][0], "format": cards[0][1]},       # Opener Alpha has wk=0 (<50!)
+        "PACE": {"name": cards[9][0], "format": cards[9][1]},     # Spin Wizard1 has pace=0 -> penalized to 10!
+        "SPIN": {"name": cards[7][0], "format": cards[7][1]},     # Pace Spearhead1 has spin=0 -> penalized to 10!
+    }
+    team = draft_slots_to_team_spec(
+        team_id="u_test",
+        team_name="Penalty XI",
+        owner_id=99,
+        username="tester",
+        slots=slots,
+        dataset_lookup=lookup,
+        stadium_key="perth",
+    )
+    assert team.wk_penalty is True
+    pace_placed = next(r for r in team.batting_order if r.get("_draft_slot") == "PACE")
+    spin_placed = next(r for r in team.batting_order if r.get("_draft_slot") == "SPIN")
+    assert pace_placed["_bowl_override_rating"] == 10.0
+    assert spin_placed["_bowl_override_rating"] == 10.0
+    assert len(team.batting_order) == 11
+    # Ensure tail 9..11 got 0.85x discounted slot-8 override
+    assert "_slot_bat_override" in team.batting_order[8]
+
+    # Single ball privacy check: commentary must never contain numeric stat ratings
+    out = resolve_delivery_outcome(
+        batter=xi_records[0],
+        bat_slot_1_based=1,
+        bowler=xi_records[7],
+        chosen_style="fast",
+        shot="attack",
+        length="good",
+        stadium_key="wankhede",
+        rng=random.Random(42),
+    )
+    assert "90" not in out["commentary"] and "92" not in out["commentary"]
+
+    # Simulate weak collapsing top-order with strong batting Impact Crusher -> verifies Tactical Sub trigger!
+    weak_top = [_make_card(f"Collapse {i}", bat_top=12, bat_tail=12, pace=85 if i > 5 else 0, wk=80 if i == 10 else 0) for i in range(11)]
+    imp = _make_card("Rescue Hero", bat_top=98, bat_tail=95, pace=92)
+    from services.cricket_engine import build_team_spec_from_squad
+    t_collapse = build_team_spec_from_squad(
+        team_id="c1", team_name="Collapse Club", owner_id=1, username="u1",
+        xi_records=weak_top, impact_record=imp, stadium_key="lords",
+    )
+    t_opp = build_team_spec_from_squad(
+        team_id="c2", team_name="Steadfast XI", owner_id=2, username="u2",
+        xi_records=xi_records, impact_record=lookup[(cards[11][0].casefold(), cards[11][1])], stadium_key="wankhede",
+    )
+    mres = simulate_t20_match(t_collapse, t_opp, overs=20, seed=7)
+    assert any("🔄 Tactical Sub:" in s for s in mres["tactical_subs"])
+
+
+@pytest.mark.asyncio
+async def test_8_team_league_rules_min_5_humans_one_per_user_and_200_prize(tmp_path: Path) -> None:
+    ctx = _build_env(tmp_path)
+    cards = await _seed_standard_roster(ctx)
+    cur: CurrencyManager = ctx.bot_data["currency_manager"]
+
+    # Prepare 5 human managers with full valid Clubhouses
+    humans = []
+    for idx in range(1, 6):
+        uid = 2000 + idx
+        u = SimpleNamespace(id=uid, username=f"mgr{idx}", full_name=f"Mgr {idx}")
+        await _give_valid_league_clubhouse(ctx, uid, f"mgr{idx}", f"Franchise {idx}", cards)
+        humans.append(u)
+
+    group_chat = SimpleNamespace(id=-100555, type="supergroup")
+    start_msg = SimpleNamespace(reply_text=AsyncMock())
+    await league_command(
+        SimpleNamespace(effective_user=humans[0], effective_chat=group_chat, effective_message=start_msg),
+        ctx,
+    )
+    lobby_text = start_msg.reply_text.call_args.args[0]
+    assert "8-TEAM CLUBHOUSE CHAMPIONSHIP | Prize: 200 Counters" in lobby_text
+    assert "Franchise 1" in lobby_text
+    markup = start_msg.reply_text.call_args.kwargs["reply_markup"]
+    join_cb = markup.inline_keyboard[0][0].callback_data
+    force_cb = markup.inline_keyboard[1][0].callback_data
+
+    # mgr1 cannot create a second league while active in one (even in another chat)
+    other_chat = SimpleNamespace(id=-100999, type="supergroup")
+    dup_start_msg = SimpleNamespace(reply_text=AsyncMock())
+    await league_command(
+        SimpleNamespace(effective_user=humans[0], effective_chat=other_chat, effective_message=dup_start_msg),
+        ctx,
+    )
+    assert "Only 1 tournament" in dup_start_msg.reply_text.call_args.args[0]
+
+    # Join 3 more humans (total 4/8)
+    for h in humans[1:4]:
+        q_join = SimpleNamespace(id=f"j-{h.id}", data=join_cb, from_user=h, answer=AsyncMock(), edit_message_text=AsyncMock())
+        await league_callback(SimpleNamespace(callback_query=q_join), ctx)
+        assert "Joined" in q_join.answer.call_args.args[0]
+
+    # Non-admin Force Start rejected
+    ctx.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member"))
+    q_nonadm = SimpleNamespace(id="f-non", data=force_cb, from_user=humans[1], answer=AsyncMock(), edit_message_text=AsyncMock())
+    await league_callback(SimpleNamespace(callback_query=q_nonadm), ctx)
+    assert "Group Chat Admins" in q_nonadm.answer.call_args.args[0]
+
+    # Admin Force Start with only 4 humans (<=4) MUST be rejected!
+    ctx.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator"))
+    q_4 = SimpleNamespace(id="f-4", data=force_cb, from_user=humans[0], answer=AsyncMock(), edit_message_text=AsyncMock())
+    await league_callback(SimpleNamespace(callback_query=q_4), ctx)
+    assert "more than 4" in q_4.answer.call_args.args[0] or "at least 5" in q_4.answer.call_args.args[0]
+
+    # 5th human joins -> now 5/8 (>4) -> Force Start succeeds and completes tournament!
+    q_j5 = SimpleNamespace(id="j-5", data=join_cb, from_user=humans[4], answer=AsyncMock(), edit_message_text=AsyncMock())
+    await league_callback(SimpleNamespace(callback_query=q_j5), ctx)
+
+    q_go = SimpleNamespace(id="f-go", data=force_cb, from_user=humans[0], answer=AsyncMock(), edit_message_text=AsyncMock())
+    await league_callback(SimpleNamespace(callback_query=q_go), ctx)
+    assert ctx.bot.send_message.call_count == 2
+    group_post = ctx.bot.send_message.call_args_list[0].kwargs["text"]
+    final_post = ctx.bot.send_message.call_args_list[1].kwargs["text"]
+    assert "Group A" in group_post and "Group B" in group_post and "NRR" in group_post
+    assert "CHAMPIONS:" in final_post
+    total_human_bal = sum([await cur.get_balance(h.id) for h in humans])
+    if "AI Franchise claimed" not in final_post:
+        assert total_human_bal == 200
+
+
+@pytest.mark.asyncio
+async def test_1v1_turn_based_pvp_super_over_secret_turns(tmp_path: Path) -> None:
+    ctx = _build_env(tmp_path)
+    cards = await _seed_standard_roster(ctx)
+    p1 = SimpleNamespace(id=3001, username="p1", full_name="Player One", is_bot=False)
+    p2 = SimpleNamespace(id=3002, username="p2", full_name="Player Two", is_bot=False)
+    await _give_valid_league_clubhouse(ctx, p1.id, "p1", "Alpha XI", cards)
+    await _give_valid_league_clubhouse(ctx, p2.id, "p2", "Omega XI", cards)
+
+    group_chat = SimpleNamespace(id=-100777, type="supergroup")
+    ctx.args = []
+    vs_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        reply_to_message=SimpleNamespace(from_user=p2),
+        entities=(),
+    )
+    await vs_command(SimpleNamespace(effective_user=p1, effective_chat=group_chat, effective_message=vs_msg), ctx)
+    acc_cb = vs_msg.reply_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    mid = acc_cb.split(":")[1]
+
+    # Wrong user tapping Accept rejected
+    q_bad = SimpleNamespace(id="pvp-bad", data=acc_cb, from_user=p1, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await pvp_callback(SimpleNamespace(callback_query=q_bad), ctx)
+    assert q_bad.answer.call_args.kwargs["show_alert"] is True
+
+    # P2 accepts -> Heads/Tails
+    q_acc = SimpleNamespace(id="pvp-acc", data=acc_cb, from_user=p2, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await pvp_callback(SimpleNamespace(callback_query=q_acc), ctx)
+    toss_cb = q_acc.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+
+    # P2 calls Heads -> toss_winner chooses Bat
+    q_toss = SimpleNamespace(id="pvp-toss", data=toss_cb, from_user=p2, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await pvp_callback(SimpleNamespace(callback_query=q_toss), ctx)
+    pvp_mgr = ctx.bot_data["pvp_manager"]
+    m_after_toss = await pvp_mgr.get_match(mid)
+    toss_winner = p1 if m_after_toss.toss_winner_id == p1.id else p2
+    choose_cb = q_toss.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+
+    q_ch = SimpleNamespace(id="pvp-ch", data=choose_cb, from_user=toss_winner, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await pvp_callback(SimpleNamespace(callback_query=q_ch), ctx)
+
+    # Play through all deliveries across both innings cleanly!
+    last_markup = q_ch.edit_message_text.call_args.kwargs["reply_markup"]
+    step_num = 0
+    while True:
+        step_num += 1
+        assert step_num < 40
+        m = await pvp_mgr.get_match(mid)
+        if m.phase == "MATCH_OVER":
+            break
+        cb = last_markup.inline_keyboard[0][0].callback_data
+        actor = p1 if (
+            (m.phase in {"SELECT_BOWLER", "BOWLER_TURN"} and m.bowling_id == p1.id)
+            or (m.phase == "BATTER_TURN" and m.batting_id == p1.id)
+            or (m.phase == "INNINGS_BREAK")
+        ) else p2
+        q = SimpleNamespace(id=f"step-{step_num}", data=cb, from_user=actor, answer=AsyncMock(), edit_message_text=AsyncMock())
+        await pvp_callback(SimpleNamespace(callback_query=q), ctx)
+        rendered_text = q.edit_message_text.call_args.args[0]
+        last_markup = q.edit_message_text.call_args.kwargs.get("reply_markup")
+        # If batter just submitted secret "attack" shot, message MUST NOT reveal "attack" to bowler!
+        if cb.startswith(f"pvp:{mid}:bat:"):
+            assert "attack" not in rendered_text.casefold()
+            assert "locked in their shot" in rendered_text
+
+
+@pytest.mark.asyncio
+async def test_blind_collection_draft_gauntlet_and_draftduel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _build_env(tmp_path)
+    cards = await _seed_standard_roster(ctx)
+    col: CollectionManager = ctx.bot_data["collection_manager"]
+    dm_mgr: DraftManager = ctx.bot_data["draft_manager"]
+    cur: CurrencyManager = ctx.bot_data["currency_manager"]
+    ch: ClubhouseManager = ctx.bot_data["clubhouse_manager"]
+
+    u1 = SimpleNamespace(id=4001, username="drafter1", full_name="Drafter One", is_bot=False)
+    await ch.set_clubhouse_name(u1.id, "Draft Kings", username="drafter1")
+    # < 15 cards rejected!
+    for n, fmt in cards[:10]:
+        await col.grant_card(u1.id, n, fmt, username="drafter1")
+    chat = SimpleNamespace(id=-100888, type="supergroup")
+    low_msg = SimpleNamespace(reply_text=AsyncMock())
+    await draft_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=low_msg), ctx)
+    assert "at least 15" in low_msg.reply_text.call_args.args[0]
+
+    # Top up to all 16 unique cards
+    for n, fmt in cards[10:]:
+        await col.grant_card(u1.id, n, fmt, username="drafter1")
+
+    # Monkeypatch AI gauntlet simulation so deterministic 3/3 sweep awards +50 Counters!
+    from services import pvp_draft_manager as pd_mod
+
+    monkeypatch.setattr(
+        pd_mod,
+        "simulate_t20_match",
+        lambda u_spec, ai_spec, overs=20, seed=None: {
+            "winner_id": u_spec.team_id,
+            "summary_line": f"{u_spec.team_name} 185/4 vs {ai_spec.team_name} 160/8",
+        },
+    )
+
+    draft_msg = SimpleNamespace(reply_text=AsyncMock())
+    await draft_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=draft_msg), ctx)
+    markup = draft_msg.reply_text.call_args.kwargs["reply_markup"]
+    # Initially 11 empty slot buttons
+    assert sum(len(row) for row in markup.inline_keyboard) == 11
+
+    # Another user cannot tap someone else's draft slot button!
+    intruder = SimpleNamespace(id=4999, username="intruder", full_name="Intruder")
+    first_cb = markup.inline_keyboard[0][0].callback_data
+    q_int = SimpleNamespace(id="drft-int", data=first_cb, from_user=intruder, answer=AsyncMock(), edit_message_text=AsyncMock())
+    await draft_callback(SimpleNamespace(callback_query=q_int), ctx)
+    assert q_int.answer.call_args.kwargs["show_alert"] is True
+
+    # Owner completes all 11 picks -> dynamic buttons shrink to 0 -> Gauntlet runs -> +50 Counters!
+    last_edit_text = ""
+    for step in range(11):
+        cb = markup.inline_keyboard[0][0].callback_data
+        q = SimpleNamespace(id=f"dr-{step}", data=cb, from_user=u1, answer=AsyncMock(), edit_message_text=AsyncMock())
+        await draft_callback(SimpleNamespace(callback_query=q), ctx)
+        last_edit_text = q.edit_message_text.call_args.args[0]
+        markup = q.edit_message_text.call_args.kwargs.get("reply_markup")
+    assert markup is None
+    assert "GAUNTLET SWEPT (3/3)! +50 Counters" in last_edit_text
+    assert await cur.get_balance(u1.id) == 50
+
+    # /draftduel parallel boards -> finishing both spawns a live PvP TOSS_CALL!
+    u2 = SimpleNamespace(id=4002, username="drafter2", full_name="Drafter Two", is_bot=False)
+    for n, fmt in cards:
+        await col.grant_card(u2.id, n, fmt, username="drafter2")
+    duel_msg = SimpleNamespace(
+        reply_text=AsyncMock(),
+        reply_to_message=SimpleNamespace(from_user=u2),
+        entities=(),
+    )
+    ctx.args = []
+    await draftduel_command(SimpleNamespace(effective_user=u1, effective_chat=chat, effective_message=duel_msg), ctx)
+    assert duel_msg.reply_text.call_count == 2
+    m1_markup = duel_msg.reply_text.call_args_list[0].kwargs["reply_markup"]
+    m2_markup = duel_msg.reply_text.call_args_list[1].kwargs["reply_markup"]
+
+    for idx, (owner_obj, mk) in enumerate([(u1, m1_markup), (u2, m2_markup)]):
+        curr_mk = mk
+        for step in range(11):
+            cb = curr_mk.inline_keyboard[0][0].callback_data
+            q = SimpleNamespace(id=f"dd-{idx}-{step}", data=cb, from_user=owner_obj, answer=AsyncMock(), edit_message_text=AsyncMock())
+            await draft_callback(SimpleNamespace(callback_query=q), ctx)
+            curr_mk = q.edit_message_text.call_args.kwargs.get("reply_markup")
+
+    # Both finished -> launched 1v1 PvP match in chat with Toss button!
+    assert ctx.bot.send_message.called
+    pvp_post = ctx.bot.send_message.call_args.kwargs["text"]
+    assert "1v1 SUPER OVER CLASH" in pvp_post

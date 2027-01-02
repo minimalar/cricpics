@@ -7,6 +7,10 @@ user_balances.json
 daily_market.json
 auctions.json
 user_clubhouse.json
+user_profiles.json
+league_lobbies.json
+pvp_matches.json
+draft_sessions.json
 
 # Python
 __pycache__/

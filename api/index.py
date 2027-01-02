@@ -30,8 +30,15 @@ from services.auction_manager import (
     MIN_BID_AMOUNT,
     AuctionManager,
 )
-from services.clubhouse_manager import ClubhouseError, ClubhouseManager, SlotType
+from services.clubhouse_manager import (
+    MAX_SUBSTITUTES,
+    STADIUM_CARDS,
+    ClubhouseError,
+    ClubhouseManager,
+    SlotType,
+)
 from services.collection_manager import CollectionError, CollectionManager
+from services.cricket_engine import detect_team_chemistry
 from services.currency_manager import CurrencyManager
 from services.database import DatabaseError, PostgresDatabase
 from services.dataset_manager import DatasetManager
@@ -144,6 +151,16 @@ class WebAppClubhouseCardRequest(BaseModel):
     init_data: str
     player_name: str
     format: str
+
+
+class WebAppClubhouseNameRequest(BaseModel):
+    init_data: str
+    clubhouse_name: str
+
+
+class WebAppStadiumRequest(BaseModel):
+    init_data: str
+    stadium_key: str
 
 
 app = FastAPI(title="Cricket Player Database Bot API", version="1.0.0")
@@ -803,12 +820,63 @@ _WEBAPP_HTML = """<!doctype html>
         const data = await apiPost("/api/webapp/clubhouse", {});
         const squad = data.squad;
         const cards = data.cards || [];
-        document.getElementById("title").textContent = "Cricket Clubhouse";
-        document.getElementById("status").textContent = `XI ${squad.starting_xi.length}/11 • Impact ${squad.impact_player ? 1 : 0}/1 • Subs ${squad.substitutes.length}/3`;
+        const profile = data.profile || {};
+        const stadiums = data.stadiums || [];
+        const chemPerks = data.chemistry_perks || [];
+        const leagueErrs = data.league_errors || [];
+        const clubName = profile.clubhouse_name || "";
+        const activeStadium = profile.home_stadium || "wankhede";
+        document.getElementById("title").textContent = clubName ? `Clubhouse • ${clubName}` : "Cricket Clubhouse";
+        document.getElementById("status").textContent = `XI ${squad.starting_xi.length}/11 • Impact ${squad.impact_player ? 1 : 0}/1 • Subs ${squad.substitutes.length}/4`;
         root.innerHTML = "";
 
+        const profBox = document.createElement("div"); profBox.className = "panel-box";
+        profBox.innerHTML = `<b>🏟️ Clubhouse Name & Home Stadium</b>`;
+        const nameRow = document.createElement("div"); nameRow.className = "bid-row"; nameRow.style.marginTop = "8px";
+        const nameInp = document.createElement("input");
+        nameInp.type = "text"; nameInp.className = "num-input"; nameInp.style.flex = "1"; nameInp.style.textAlign = "left";
+        nameInp.maxLength = 24; nameInp.placeholder = "3-24 alnum + spaces (e.g. Royal Strikers)";
+        nameInp.value = clubName;
+        const saveClubBtn = document.createElement("button"); saveClubBtn.className = "btn btn-primary"; saveClubBtn.textContent = "Save Name";
+        saveClubBtn.onclick = async () => {
+          try {
+            await apiPost("/api/webapp/clubhouse/profile", { clubhouse_name: nameInp.value });
+            showToast("✅ Clubhouse name saved!");
+            loadClubhouse();
+          } catch (err) { showToast("❌ " + err.message); }
+        };
+        nameRow.appendChild(nameInp); nameRow.appendChild(saveClubBtn);
+        profBox.appendChild(nameRow);
+        if (stadiums.length) {
+          const stadWrap = document.createElement("div"); stadWrap.style.display = "flex"; stadWrap.style.gap = "6px"; stadWrap.style.flexWrap = "wrap"; stadWrap.style.marginTop = "8px";
+          for (const st of stadiums) {
+            const sb = document.createElement("button");
+            sb.className = "btn " + (st.key === activeStadium ? "btn-primary" : "btn-ghost");
+            sb.textContent = `${st.icon} ${st.short}`;
+            sb.title = st.perk;
+            sb.onclick = async () => {
+              try {
+                await apiPost("/api/webapp/clubhouse/stadium", { stadium_key: st.key });
+                showToast(`🏟️ Home ground: ${st.name}`);
+                loadClubhouse();
+              } catch (err) { showToast("❌ " + err.message); }
+            };
+            stadWrap.appendChild(sb);
+          }
+          profBox.appendChild(stadWrap);
+        }
+        const readyDiv = document.createElement("div"); readyDiv.className = "sub"; readyDiv.style.marginTop = "8px";
+        readyDiv.textContent = leagueErrs.length ? ("League Status: " + leagueErrs[0]) : "✅ Ready for 8-Team League Championship!";
+        profBox.appendChild(readyDiv);
+        if (chemPerks.length) {
+          const chemDiv = document.createElement("div"); chemDiv.className = "sub"; chemDiv.style.marginTop = "6px"; chemDiv.style.color = "#86efac";
+          chemDiv.textContent = "Chemistry: " + chemPerks.join(" • ");
+          profBox.appendChild(chemDiv);
+        }
+        root.appendChild(profBox);
+
         const banner = document.createElement("div"); banner.className = "banner";
-        banner.innerHTML = `<div><b>🏏 Cricket Clubhouse Squad</b><div class="sub">XI (${squad.starting_xi.length}/11) • Impact (${squad.impact_player ? 1 : 0}/1) • Subs (${squad.substitutes.length}/3)</div></div>`;
+        banner.innerHTML = `<div><b>🏏 Cricket Clubhouse Squad (16 Cards)</b><div class="sub">XI (${squad.starting_xi.length}/11) • Impact (${squad.impact_player ? 1 : 0}/1) • Subs (${squad.substitutes.length}/4)</div></div>`;
         const clrBtn = document.createElement("button"); clrBtn.className = "btn btn-danger"; clrBtn.textContent = "🗑 Clear";
         clrBtn.onclick = async () => { await apiPost("/api/webapp/clubhouse/clear", {}); showToast("🧹 Squad cleared"); loadClubhouse(); };
         banner.appendChild(clrBtn);
@@ -833,7 +901,7 @@ _WEBAPP_HTML = """<!doctype html>
         };
         addSectionBox(`Starting XI (${squad.starting_xi.length}/11)`, squad.starting_xi, "panel-xi");
         addSectionBox(`⚡ Impact Player (${squad.impact_player ? 1 : 0}/1)`, squad.impact_player ? [squad.impact_player] : [], "panel-impact");
-        addSectionBox(`🪑 Substitutes (${squad.substitutes.length}/3)`, squad.substitutes, "panel-sub");
+        addSectionBox(`🪑 Substitutes (${squad.substitutes.length}/4)`, squad.substitutes, "panel-sub");
 
         const keyOf = (item) => `${String(item.name || "").trim().toLowerCase()}|${String(item.format || "").toLowerCase()}`;
         const nameOf = (item) => String(item.name || "").trim().toLowerCase();
@@ -1220,34 +1288,95 @@ async def webapp_auction_bid(body: WebAppAuctionBidRequest) -> JSONResponse:
 
 @app.post("/api/webapp/clubhouse")
 async def webapp_clubhouse(body: WebAppAuthRequest) -> JSONResponse:
-    """Return user's Cricket Clubhouse squad and owned cards."""
+    """Return user's Cricket Clubhouse squad, profile, stadium perks, and owned cards."""
     cfg = Settings.from_env()
     user_id, _, _ = _verify_webapp_user(body.init_data, cfg)
     db = _require_webapp_db(cfg)
 
-    clubhouse_manager = ClubhouseManager(clubhouse_file=cfg.user_clubhouse_file, db=db)
+    clubhouse_manager = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+        db=db,
+    )
     collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
     dataset_manager = DatasetManager(datasets_dir=cfg.datasets_dir, db=db)
 
-    squad = await clubhouse_manager.get_squad(user_id)
+    val = await clubhouse_manager.validate_league_squad(
+        user_id, dataset_manager=dataset_manager
+    )
+    chem = detect_team_chemistry(val["xi_records"])
     owned_cards = await collection_manager.get_user_cards(user_id)
     datasets = await dataset_manager.read_all_formats()
     return JSONResponse(
         content={
-            "squad": squad.to_dict(),
+            "squad": val["squad"].to_dict(),
+            "profile": val["profile"].to_dict() if val["profile"] else None,
+            "stadiums": [
+                {"key": s["key"], "name": s["name"], "short": s["short"], "icon": s["icon"], "perk": s["perk"]}
+                for s in STADIUM_CARDS.values()
+            ],
+            "chemistry_perks": chem["perks"],
+            "league_ready": val["valid"],
+            "league_errors": val["errors"],
             "cards": _enrich_owned_cards(owned_cards, datasets, cfg),
         }
     )
 
 
+@app.post("/api/webapp/clubhouse/profile")
+async def webapp_clubhouse_profile(body: WebAppClubhouseNameRequest) -> JSONResponse:
+    """Save unique profanity-checked Clubhouse Name from Web App."""
+    cfg = Settings.from_env()
+    user_id, user_name, username = _verify_webapp_user(body.init_data, cfg)
+    db = _require_webapp_db(cfg)
+
+    clubhouse_manager = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+        db=db,
+    )
+    try:
+        profile = await clubhouse_manager.set_clubhouse_name(
+            user_id, body.clubhouse_name, username=username or user_name
+        )
+    except ClubhouseError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(content={"ok": True, "profile": profile.to_dict()})
+
+
+@app.post("/api/webapp/clubhouse/stadium")
+async def webapp_clubhouse_stadium(body: WebAppStadiumRequest) -> JSONResponse:
+    """Equip a Home Stadium Card from Web App."""
+    cfg = Settings.from_env()
+    user_id, user_name, username = _verify_webapp_user(body.init_data, cfg)
+    db = _require_webapp_db(cfg)
+
+    clubhouse_manager = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+        db=db,
+    )
+    try:
+        profile = await clubhouse_manager.set_home_stadium(
+            user_id, body.stadium_key, username=username or user_name
+        )
+    except ClubhouseError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(content={"ok": True, "profile": profile.to_dict()})
+
+
 @app.post("/api/webapp/clubhouse/assign")
 async def webapp_clubhouse_assign(body: WebAppClubhouseAssignRequest) -> JSONResponse:
-    """Assign an owned card into Cricket Starting XI (11), Impact Player (1), or Substitutes (3)."""
+    """Assign an owned card into Cricket Starting XI (11), Impact Player (1), or Substitutes (4)."""
     cfg = Settings.from_env()
     user_id, _, _ = _verify_webapp_user(body.init_data, cfg)
     db = _require_webapp_db(cfg)
 
-    clubhouse_manager = ClubhouseManager(clubhouse_file=cfg.user_clubhouse_file, db=db)
+    clubhouse_manager = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+        db=db,
+    )
     collection_manager = CollectionManager(cards_file=cfg.user_cards_file, db=db)
     owned_cards = await collection_manager.get_user_cards(user_id)
 
@@ -1272,7 +1401,11 @@ async def webapp_clubhouse_remove(body: WebAppClubhouseCardRequest) -> JSONRespo
     user_id, _, _ = _verify_webapp_user(body.init_data, cfg)
     db = _require_webapp_db(cfg)
 
-    clubhouse_manager = ClubhouseManager(clubhouse_file=cfg.user_clubhouse_file, db=db)
+    clubhouse_manager = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+        db=db,
+    )
     squad = await clubhouse_manager.remove_card(
         user_id, player_name=body.player_name, fmt=body.format
     )
@@ -1286,6 +1419,10 @@ async def webapp_clubhouse_clear(body: WebAppAuthRequest) -> JSONResponse:
     user_id, _, _ = _verify_webapp_user(body.init_data, cfg)
     db = _require_webapp_db(cfg)
 
-    clubhouse_manager = ClubhouseManager(clubhouse_file=cfg.user_clubhouse_file, db=db)
+    clubhouse_manager = ClubhouseManager(
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+        db=db,
+    )
     squad = await clubhouse_manager.clear_squad(user_id)
     return JSONResponse(content={"ok": True, "squad": squad.to_dict()})

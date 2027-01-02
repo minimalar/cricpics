@@ -19,7 +19,9 @@ from services.currency_manager import CurrencyManager
 from services.database import PostgresDatabase
 from services.dataset_manager import DatasetManager
 from services.github_upload import GitHubUploader
+from services.league_manager import LeagueManager
 from services.market_manager import MarketManager
+from services.pvp_draft_manager import DraftManager, PvPManager
 from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
 
@@ -250,7 +252,47 @@ def get_clubhouse_manager(context: ContextTypes.DEFAULT_TYPE) -> ClubhouseManage
     if manager is None:
         cfg = get_settings(context)
         db = get_database(context)
-        manager = ClubhouseManager(clubhouse_file=cfg.user_clubhouse_file, db=db)
+        manager = ClubhouseManager(
+            clubhouse_file=cfg.user_clubhouse_file,
+            profiles_file=cfg.user_profiles_file,
+            db=db,
+        )
         manager.ensure_initialized()
         context.bot_data["clubhouse_manager"] = manager
+    return manager
+
+
+def get_league_manager(context: ContextTypes.DEFAULT_TYPE) -> LeagueManager:
+    """Retrieve shared `LeagueManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("league_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = LeagueManager(leagues_file=cfg.leagues_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["league_manager"] = manager
+    return manager
+
+
+def get_pvp_manager(context: ContextTypes.DEFAULT_TYPE) -> PvPManager:
+    """Retrieve shared `PvPManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("pvp_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = PvPManager(pvp_file=cfg.pvp_matches_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["pvp_manager"] = manager
+    return manager
+
+
+def get_draft_manager(context: ContextTypes.DEFAULT_TYPE) -> DraftManager:
+    """Retrieve shared `DraftManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("draft_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = DraftManager(drafts_file=cfg.draft_sessions_file, db=db)
+        manager.ensure_initialized()
+        context.bot_data["draft_manager"] = manager
     return manager

@@ -14,6 +14,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    ConversationHandler,
     MessageHandler,
     filters,
 )
@@ -43,6 +44,7 @@ from handlers.contracts import (
     contracted_command,
     settle_ended_auctions_and_notify,
 )
+from handlers.draft import draft_callback, draft_command, draftduel_command
 from handlers.economy import (
     addcash_command,
     bal_command,
@@ -59,7 +61,9 @@ from handlers.inspect import (
     inspect_format_callback,
     inspect_suggestion_callback,
 )
+from handlers.league import league_callback, league_command
 from handlers.players import players_command, players_filter_callback
+from handlers.pvp import pvp_callback, vs_command
 from handlers.removeplayer import removeplayer_callback, removeplayer_command
 from handlers.search import (
     process_due_searches,
@@ -73,7 +77,13 @@ from handlers.spawn import (
     testspawn_command,
     win_command,
 )
-from handlers.start import start_command
+from handlers.start import (
+    ONBOARD_CLUBHOUSE_NAME,
+    onboard_cancel_command,
+    onboard_clubhouse_name_handler,
+    setclub_command,
+    start_command,
+)
 from services.admin_manager import AdminManager
 from services.auction_manager import AuctionManager
 from services.clubhouse_manager import ClubhouseManager
@@ -82,7 +92,9 @@ from services.currency_manager import CurrencyManager
 from services.database import PostgresDatabase
 from services.dataset_manager import DatasetManager
 from services.github_upload import GitHubUploader
+from services.league_manager import LeagueManager
 from services.market_manager import MarketManager
+from services.pvp_draft_manager import DraftManager, PvPManager
 from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
 
@@ -225,9 +237,20 @@ def build_application(
     auction_manager.ensure_initialized()
 
     clubhouse_manager = ClubhouseManager(
-        clubhouse_file=cfg.user_clubhouse_file, db=active_db
+        clubhouse_file=cfg.user_clubhouse_file,
+        profiles_file=cfg.user_profiles_file,
+        db=active_db,
     )
     clubhouse_manager.ensure_initialized()
+
+    league_manager = LeagueManager(leagues_file=cfg.leagues_file, db=active_db)
+    league_manager.ensure_initialized()
+
+    pvp_manager = PvPManager(pvp_file=cfg.pvp_matches_file, db=active_db)
+    pvp_manager.ensure_initialized()
+
+    draft_manager = DraftManager(drafts_file=cfg.draft_sessions_file, db=active_db)
+    draft_manager.ensure_initialized()
 
     github_uploader = GitHubUploader(app_settings=cfg)
 
@@ -258,18 +281,42 @@ def build_application(
     application.bot_data["market_manager"] = market_manager
     application.bot_data["auction_manager"] = auction_manager
     application.bot_data["clubhouse_manager"] = clubhouse_manager
+    application.bot_data["league_manager"] = league_manager
+    application.bot_data["pvp_manager"] = pvp_manager
+    application.bot_data["draft_manager"] = draft_manager
     application.bot_data["github_uploader"] = github_uploader
     application.bot_data["callback_dedup"] = CallbackDeduplicator()
 
     # Register command and callback handlers before ConversationHandler so normal
     # commands like /flex or /players remain accessible at any time.
-    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(
+        ConversationHandler(
+            entry_points=[CommandHandler("start", start_command)],
+            states={
+                ONBOARD_CLUBHOUSE_NAME: [
+                    MessageHandler(
+                        filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+                        onboard_clubhouse_name_handler,
+                    )
+                ]
+            },
+            fallbacks=[CommandHandler("cancel", onboard_cancel_command)],
+            per_user=True,
+            per_chat=True,
+            allow_reentry=True,
+        )
+    )
+    application.add_handler(CommandHandler("setclub", setclub_command))
     application.add_handler(CommandHandler("flex", flex_command))
     application.add_handler(CommandHandler("mycards", mycards_command))
     application.add_handler(CommandHandler("search", search_command))
     application.add_handler(CommandHandler(["market", "marketplace"], market_command))
     application.add_handler(CommandHandler(["bal", "balance"], bal_command))
     application.add_handler(CommandHandler("clubhouse", clubhouse_command))
+    application.add_handler(CommandHandler(["league", "tournament"], league_command))
+    application.add_handler(CommandHandler(["vs", "duel"], vs_command))
+    application.add_handler(CommandHandler(["draft", "showdown"], draft_command))
+    application.add_handler(CommandHandler("draftduel", draftduel_command))
     application.add_handler(CommandHandler("contracted", contracted_command))
     application.add_handler(CommandHandler("win", win_command))
     application.add_handler(CommandHandler("players", players_command))
@@ -342,6 +389,21 @@ def build_application(
     application.add_handler(
         CallbackQueryHandler(
             clubhouse_callback, pattern=r"^ch:\d+:.+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            league_callback, pattern=r"^lg:[0-9a-f]{10}:(join|leave|force)$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            pvp_callback, pattern=r"^pvp:[0-9a-f]{10}:.+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            draft_callback, pattern=r"^drft:[0-9a-f]{10}:.+$"
         )
     )
     application.add_handler(build_addplayer_conversation_handler())

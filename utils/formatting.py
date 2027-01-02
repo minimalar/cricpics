@@ -45,14 +45,20 @@ def format_welcome_message() -> str:
         "<b>Cricket Player Database &amp; Flex Card Bot</b>\n\n"
         "Explore player profiles, collect cricket cards across formats "
         "(<b>ODI</b>, <b>TEST</b>, <b>T20</b>, <b>IPL</b>), duel in 1-hour searches, "
-        "build your Cricket Clubhouse XI, bid in weekly auctions, and shop in the Web Sport Marketplace.\n\n"
+        "build your Cricket Clubhouse XI, compete in 8-Team Championships, 1v1 Super Overs, "
+        "and Blind Collection Drafts!\n\n"
         "<b>Available Commands:</b>\n"
+        "• <code>/setclub &lt;name&gt;</code> — Set your custom Clubhouse Name\n"
         "• <code>/flex &lt;player name&gt;</code> — View a flex card you own\n"
         "• <code>/mycards</code> — View all cards you own\n"
         "• <code>/search &lt;role&gt;</code> — Search 1 hour (works in DM too, result sent to DM)\n"
         "• <code>/market</code> — Open the Web Sport Marketplace &amp; Live Auction Room\n"
         "• <code>/bal</code> / <code>/balance</code> — Check your Counters (💮) balance\n"
-        "• <code>/clubhouse</code> — Set your Cricket XI (11 + 1 Impact + 3 Subs)\n"
+        "• <code>/clubhouse</code> — Set your Cricket XI (11 + 1 Impact + 4 Subs) &amp; Stadium\n"
+        "• <code>/league</code> / <code>/tournament</code> — Host/join 8-Team Championship (+200 💮)\n"
+        "• <code>/vs @opponent</code> — Challenge a friend to 1v1 Turn-Based PvP\n"
+        "• <code>/draft</code> / <code>/showdown</code> — Blind Collection Draft Gauntlet (+50 💮)\n"
+        "• <code>/draftduel @opponent</code> — 60s 1v1 Blind Draft Clash\n"
         "• <code>/contracted</code> — Unpack won auction contracts into 4 random cards\n"
         "• <code>/win &lt;cricketer name&gt;</code> — Claim a group card drop\n\n"
         "<i>Example:</i> <code>/flex Virat Kohli</code>"
@@ -65,13 +71,18 @@ def format_cben_menu(*, is_owner: bool = False) -> str:
         "<b>🛠 Control Center (/cben — Admin Only)</b>",
         "",
         "<b>User Bot Commands:</b>",
-        "• <code>/start</code> — Welcome overview",
+        "• <code>/start</code> — Welcome overview &amp; Clubhouse onboarding",
+        "• <code>/setclub &lt;name&gt;</code> — Register or rename your Clubhouse",
         "• <code>/flex &lt;player name&gt;</code> — View an owned flex card",
         "• <code>/mycards [format]</code> — View your collected cards",
         "• <code>/search &lt;wicketkeeper|bowler|batter|all rounder&gt;</code> — 1-hour role search (DM result)",
         "• <code>/market</code> (<code>/marketplace</code>) — Web Sport Marketplace &amp; Live Auction Room",
         "• <code>/bal</code> / <code>/balance</code> — Check Counters (💮) cash balance",
-        "• <code>/clubhouse</code> — Cricket Clubhouse squad (11 + 1 Impact + 3 Subs)",
+        "• <code>/clubhouse</code> — Cricket Clubhouse squad (11 + 1 Impact + 4 Subs) &amp; Stadium",
+        "• <code>/league</code> (<code>/tournament</code>) — 8-Team Championship lobby (+200 💮)",
+        "• <code>/vs</code> (<code>/duel</code>) <code>@opponent</code> — 1v1 Turn-Based PvP Super Over",
+        "• <code>/draft</code> (<code>/showdown</code>) — Solo Blind Draft Gauntlet (+50 💮)",
+        "• <code>/draftduel @opponent</code> — 60s 1v1 Blind Draft Duel",
         "• <code>/contracted</code> — Unpack contracts into 4 random players",
         "• <code>/win &lt;cricketer name&gt;</code> — Claim a group drop",
         "",

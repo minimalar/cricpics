@@ -233,13 +233,13 @@ async def test_weekly_auction_sun_to_sat_limits_escrow_and_contracted(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_clubhouse_cricket_11_plus_1_impact_plus_3_subs(tmp_path: Path) -> None:
+async def test_clubhouse_cricket_11_plus_1_impact_plus_4_subs(tmp_path: Path) -> None:
     ctx = _build_ctx(tmp_path)
     cm: CollectionManager = ctx.bot_data["collection_manager"]
     ch: ClubhouseManager = ctx.bot_data["clubhouse_manager"]
 
     user = SimpleNamespace(id=777, username="captain")
-    for i in range(16):
+    for i in range(17):
         await cm.grant_card(user.id, f"Cricketer {i}", ("odi", "test", "t20", "ipl")[i % 4])
     owned = await cm.get_user_cards(user.id)
 
@@ -267,7 +267,7 @@ async def test_clubhouse_cricket_11_plus_1_impact_plus_3_subs(tmp_path: Path) ->
     await ch.assign_card(user.id, slot_type="xi", player_name="Virat Kohli", fmt="t20", owned_cards=owned_with_vk)
     await ch.clear_squad(user.id)
 
-    # Fill 11 XI + 1 Impact + 3 Subs = 15 max; 12th XI and 4th Sub rejected cleanly
+    # Fill 11 XI + 1 Impact + 4 Subs = 16 max; 12th XI and 5th Sub rejected cleanly
     for i in range(MAX_STARTING_XI):
         await ch.assign_card(
             user.id, slot_type="xi", player_name=owned[i]["name"], fmt=owned[i]["format"], owned_cards=owned
@@ -286,14 +286,14 @@ async def test_clubhouse_cricket_11_plus_1_impact_plus_3_subs(tmp_path: Path) ->
         )
     with pytest.raises(ClubhouseError):
         await ch.assign_card(
-            user.id, slot_type="sub", player_name=owned[15]["name"], fmt=owned[15]["format"], owned_cards=owned
+            user.id, slot_type="sub", player_name=owned[16]["name"], fmt=owned[16]["format"], owned_cards=owned
         )
 
     squad = await ch.get_squad(user.id)
     assert len(squad.starting_xi) == 11
     assert squad.impact_player is not None
-    assert len(squad.substitutes) == 3
-    assert squad.total_selected() == 15
+    assert len(squad.substitutes) == 4
+    assert squad.total_selected() == 16
 
     # /clubhouse shows Cricket button and navigates cleanly
     home_msg = SimpleNamespace(reply_text=AsyncMock())

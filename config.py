@@ -133,6 +133,10 @@ class Settings:
     market_file: Path = BASE_DIR / "daily_market.json"
     auctions_file: Path = BASE_DIR / "auctions.json"
     user_clubhouse_file: Path = BASE_DIR / "user_clubhouse.json"
+    user_profiles_file: Path = BASE_DIR / "user_profiles.json"
+    leagues_file: Path = BASE_DIR / "league_lobbies.json"
+    pvp_matches_file: Path = BASE_DIR / "pvp_matches.json"
+    draft_sessions_file: Path = BASE_DIR / "draft_sessions.json"
     github_token: str = ""
     github_owner: str = "minimalar"
     github_repo: str = "cricpics"
@@ -147,6 +151,9 @@ class Settings:
     spawn_options_count: int = 4
     spawn_timeout_seconds: int = 300
     search_duration_seconds: int = 3600
+    league_prize_counters: int = 200
+    draft_gauntlet_counters: int = 50
+    min_draft_cards: int = 15
     log_level: str = "INFO"
 
     @property
@@ -184,6 +191,22 @@ class Settings:
         club_raw = os.getenv("USER_CLUBHOUSE_FILE", "").strip()
         user_clubhouse_file = (
             Path(club_raw) if club_raw else (BASE_DIR / "user_clubhouse.json")
+        )
+        profiles_raw = os.getenv("USER_PROFILES_FILE", "").strip()
+        user_profiles_file = (
+            Path(profiles_raw) if profiles_raw else (BASE_DIR / "user_profiles.json")
+        )
+        leagues_raw = os.getenv("LEAGUES_FILE", "").strip()
+        leagues_file = (
+            Path(leagues_raw) if leagues_raw else (BASE_DIR / "league_lobbies.json")
+        )
+        pvp_raw = os.getenv("PVP_MATCHES_FILE", "").strip()
+        pvp_matches_file = (
+            Path(pvp_raw) if pvp_raw else (BASE_DIR / "pvp_matches.json")
+        )
+        draft_raw = os.getenv("DRAFT_SESSIONS_FILE", "").strip()
+        draft_sessions_file = (
+            Path(draft_raw) if draft_raw else (BASE_DIR / "draft_sessions.json")
         )
 
         thresholds = ThresholdConfig(
@@ -249,6 +272,10 @@ class Settings:
             market_file=market_file,
             auctions_file=auctions_file,
             user_clubhouse_file=user_clubhouse_file,
+            user_profiles_file=user_profiles_file,
+            leagues_file=leagues_file,
+            pvp_matches_file=pvp_matches_file,
+            draft_sessions_file=draft_sessions_file,
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
             github_owner=os.getenv("GITHUB_OWNER", "minimalar").strip() or "minimalar",
             github_repo=os.getenv("GITHUB_REPO", "cricpics").strip() or "cricpics",
@@ -274,6 +301,15 @@ class Settings:
             ),
             search_duration_seconds=_parse_int_env(
                 "SEARCH_DURATION_SECONDS", 3600, min_value=0, max_value=86400
+            ),
+            league_prize_counters=_parse_int_env(
+                "LEAGUE_PRIZE_COUNTERS", 200, min_value=1, max_value=100000
+            ),
+            draft_gauntlet_counters=_parse_int_env(
+                "DRAFT_GAUNTLET_COUNTERS", 50, min_value=1, max_value=100000
+            ),
+            min_draft_cards=_parse_int_env(
+                "MIN_DRAFT_CARDS", 15, min_value=11, max_value=100
             ),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         )

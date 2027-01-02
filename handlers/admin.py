@@ -28,12 +28,17 @@ logger = logging.getLogger(__name__)
 
 PUBLIC_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("start", "Welcome message and bot guide"),
+    BotCommand("setclub", "Set or rename your custom Clubhouse Name"),
     BotCommand("flex", "View a flex card you own"),
     BotCommand("mycards", "View all cards in your collection"),
     BotCommand("search", "Search 1 hour for a card by role (DM result)"),
     BotCommand("market", "Open Web Sport Marketplace & Auction Room"),
     BotCommand("bal", "Check your Counters (💮) balance"),
-    BotCommand("clubhouse", "Set Cricket XI, Impact Player & Substitutes"),
+    BotCommand("clubhouse", "Set Cricket XI, Impact, 4 Subs & Stadium"),
+    BotCommand("league", "Host or join an 8-Team Clubhouse Championship"),
+    BotCommand("vs", "Challenge a player to 1v1 Super Over PvP"),
+    BotCommand("draft", "Blind Collection Draft Solo Gauntlet (+50 💮)"),
+    BotCommand("draftduel", "1v1 60s Blind Draft & Super Over Clash"),
     BotCommand("contracted", "Unpack auction contracts into 4 cards"),
     BotCommand("win", "Claim an active group card drop"),
 )

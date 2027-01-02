@@ -1,4 +1,4 @@
-"""Handler for `/clubhouse` interactive Cricket squad builder (11 XI + 1 Impact + 3 Subs)."""
+"""Handler for `/clubhouse` interactive Cricket squad builder (11 XI + 1 Impact + 4 Subs)."""
 
 from __future__ import annotations
 
@@ -17,18 +17,23 @@ from handlers import (
     get_callback_dedup,
     get_clubhouse_manager,
     get_collection_manager,
+    get_dataset_manager,
     get_settings,
 )
 from services.clubhouse_manager import (
     MAX_IMPACT_PLAYERS,
     MAX_STARTING_XI,
     MAX_SUBSTITUTES,
+    STADIUM_CARDS,
     ClubhouseError,
     ClubhouseManager,
     ClubhouseSquad,
     SlotType,
+    UserProfile,
+    get_stadium_meta,
 )
 from services.collection_manager import CollectionError
+from services.cricket_engine import detect_team_chemistry
 from utils.validators import canonical_name_key
 
 logger = logging.getLogger(__name__)
@@ -47,13 +52,27 @@ def _clubhouse_home_markup(user_id: int, *, webapp_url: str, is_private: bool) -
     return InlineKeyboardMarkup(rows)
 
 
-def _format_squad_text(squad: ClubhouseSquad) -> str:
+def _format_squad_text(
+    squad: ClubhouseSquad,
+    *,
+    profile: UserProfile | None = None,
+    perks: list[str] | None = None,
+    league_errors: list[str] | None = None,
+) -> str:
     xi_count = len(squad.starting_xi)
     imp_count = 1 if squad.impact_player else 0
     sub_count = len(squad.substitutes)
+    club_label = (
+        html.escape(profile.clubhouse_name)
+        if profile and profile.clubhouse_name
+        else "<i>Not named (/setclub)</i>"
+    )
+    stad = profile.stadium_meta if profile else get_stadium_meta(None)
+
     lines = [
-        "🏟 <b>Clubhouse — 🏏 Cricket Squad</b>",
-        f"<i>Starting XI ({xi_count}/{MAX_STARTING_XI}) • Impact Player ({imp_count}/{MAX_IMPACT_PLAYERS}) • Substitutes ({sub_count}/{MAX_SUBSTITUTES})</i>",
+        f"🏟 <b>Clubhouse: {club_label}</b>",
+        f"{stad['icon']} <b>Home Ground:</b> {html.escape(stad['name'])}",
+        f"<i>XI ({xi_count}/{MAX_STARTING_XI}) • Impact ({imp_count}/{MAX_IMPACT_PLAYERS}) • Subs ({sub_count}/{MAX_SUBSTITUTES})</i>",
         "",
         f"<b>Starting XI ({xi_count}/{MAX_STARTING_XI}):</b>",
     ]
@@ -81,7 +100,22 @@ def _format_squad_text(squad: ClubhouseSquad) -> str:
             fmt_label = FORMAT_LABELS.get(c["format"], c["format"].upper())
             lines.append(f"{i}. <b>{html.escape(c['name'])}</b> ({fmt_label})")
     else:
-        lines.append("<i>Empty — add up to 3 cards</i>")
+        lines.append("<i>Empty — add up to 4 cards</i>")
+
+    if perks:
+        lines.append("")
+        lines.append("<b>🔗 Active Chemistry Perks:</b>")
+        for perk in perks:
+            lines.append(f"• {html.escape(perk)}")
+
+    if league_errors is not None:
+        lines.append("")
+        if not league_errors:
+            lines.append("🏆 <b>League Status:</b> ✅ Ready for 8-Team Championship!")
+        else:
+            lines.append("🏆 <b>League Status:</b> ❌ Not ready yet:")
+            for err in league_errors[:3]:
+                lines.append(f"  • {html.escape(err)}")
 
     return "\n".join(lines)
 
@@ -94,11 +128,26 @@ def _build_squad_keyboard(user_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton("⚡ Impact Player (1)", callback_data=f"ch:{user_id}:pick:impact:0"),
             ],
             [
-                InlineKeyboardButton("🪑 Substitutes (3)", callback_data=f"ch:{user_id}:pick:sub:0"),
+                InlineKeyboardButton(f"🪑 Substitutes ({MAX_SUBSTITUTES})", callback_data=f"ch:{user_id}:pick:sub:0"),
                 InlineKeyboardButton("🧹 Remove / Clear", callback_data=f"ch:{user_id}:rem:0"),
+            ],
+            [
+                InlineKeyboardButton("↕ Order XI", callback_data=f"ch:{user_id}:order"),
+                InlineKeyboardButton("🏟️ Home Stadium", callback_data=f"ch:{user_id}:stad"),
             ],
         ]
     )
+
+
+async def _load_rich_squad_context(
+    context: ContextTypes.DEFAULT_TYPE,
+    user_id: int,
+) -> tuple[ClubhouseSquad, UserProfile | None, list[str], list[str]]:
+    cm = get_clubhouse_manager(context)
+    dm = get_dataset_manager(context)
+    val = await cm.validate_league_squad(user_id, dataset_manager=dm)
+    chem = detect_team_chemistry(val["xi_records"])
+    return val["squad"], val["profile"], chem["perks"], val["errors"]
 
 
 async def _show_card_picker(
@@ -134,7 +183,7 @@ async def _show_card_picker(
         if key in selected_keys:
             prefix = "✓ "
         elif other_fmt is not None:
-            prefix = f"🔒 "
+            prefix = "🔒 "
         else:
             prefix = ""
         rows.append(
@@ -196,11 +245,67 @@ async def _show_remove_picker(
     if assigned:
         rows.append([InlineKeyboardButton("🗑 Clear Entire Squad", callback_data=f"ch:{user_id}:clear")])
     rows.append([InlineKeyboardButton("⬅ Back to Squad", callback_data=f"ch:{user_id}:view")])
+
     try:
         await query.edit_message_text(
-            "<b>🧹 Remove Players from Cricket Squad</b>\n\n" + _format_squad_text(squad),
+            f"<b>Remove Player from Clubhouse</b>\n{_format_squad_text(squad)}",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(rows),
+        )
+    except BadRequest:
+        pass
+
+
+async def _show_xi_order_picker(
+    query: Any, user_id: int, squad: ClubhouseSquad
+) -> None:
+    rows: list[list[InlineKeyboardButton]] = []
+    for idx, c in enumerate(squad.starting_xi):
+        fmt_label = FORMAT_LABELS.get(c["format"], c["format"].upper())
+        row_btns = [
+            InlineKeyboardButton(f"#{idx + 1} {c['name']} ({fmt_label})", callback_data=f"ch:{user_id}:noop")
+        ]
+        if idx > 0:
+            row_btns.append(InlineKeyboardButton("⬆", callback_data=f"ch:{user_id}:mv:{idx}:up"))
+        if idx + 1 < len(squad.starting_xi):
+            row_btns.append(InlineKeyboardButton("⬇", callback_data=f"ch:{user_id}:mv:{idx}:dn"))
+        rows.append(row_btns)
+    rows.append([InlineKeyboardButton("⬅ Back to Squad", callback_data=f"ch:{user_id}:view")])
+    text = (
+        "<b>↕ Reorder Starting XI Batting Order</b>\n"
+        "<i>Positions 1–11 directly affect batting slot matchups!</i>"
+        if squad.starting_xi
+        else "<b>Starting XI is empty!</b> Add players first."
+    )
+    try:
+        await query.edit_message_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows)
+        )
+    except BadRequest:
+        pass
+
+
+async def _show_stadium_picker(
+    query: Any, user_id: int, profile: UserProfile | None
+) -> None:
+    current_key = profile.home_stadium if profile else "wankhede"
+    rows: list[list[InlineKeyboardButton]] = []
+    lines = ["<b>🏟️ Select Your Home Stadium Card</b>", "<i>Active in PvP & Home Fixtures:</i>", ""]
+    for key, meta in STADIUM_CARDS.items():
+        mark = "✓ " if key == current_key else ""
+        lines.append(f"{meta['icon']} <b>{html.escape(meta['name'])}</b> — {html.escape(meta['perk'])}")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{mark}{meta['icon']} {meta['name']}",
+                    callback_data=f"ch:{user_id}:setstad:{key}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton("⬅ Back to Squad", callback_data=f"ch:{user_id}:view")])
+    try:
+        await query.edit_message_text(
+            "\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows)
         )
     except BadRequest:
         pass
@@ -209,7 +314,7 @@ async def _show_remove_picker(
 async def clubhouse_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Handle `/clubhouse` displaying sports options (Cricket: 11 XI + 1 Impact + 3 Subs)."""
+    """Open the interactive `/clubhouse` menu with Cricket 11+1+4 squad setup."""
     message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
@@ -218,16 +323,19 @@ async def clubhouse_command(
 
     cfg = get_settings(context)
     clubhouse_manager = get_clubhouse_manager(context)
-    try:
-        squad = await clubhouse_manager.get_squad(user.id)
-    except ClubhouseError as exc:
-        logger.error("Failed loading /clubhouse: %s", exc)
-        await message.reply_text("❌ Unable to load Clubhouse right now.")
-        return
-
+    squad = await clubhouse_manager.get_squad(user.id)
+    profile = await clubhouse_manager.get_profile(user.id)
     is_private = chat is not None and chat.type == ChatType.PRIVATE
+
+    club_label = (
+        html.escape(profile.clubhouse_name)
+        if profile and profile.clubhouse_name
+        else "<i>Not set (/setclub Name)</i>"
+    )
+    stad = profile.stadium_meta if profile else get_stadium_meta(None)
     text = (
-        "🏛 <b>Welcome to the Clubhouse</b>\n\n"
+        f"🏛 <b>Welcome to the Clubhouse</b> ({club_label})\n"
+        f"{stad['icon']} Home Ground: <b>{html.escape(stad['name'])}</b>\n\n"
         "Choose a sport below to manage your lineup:\n"
         f"• <b>🏏 Cricket:</b> Starting XI ({len(squad.starting_xi)}/{MAX_STARTING_XI}), "
         f"Impact Player ({1 if squad.impact_player else 0}/{MAX_IMPACT_PLAYERS}), "
@@ -271,20 +379,62 @@ async def clubhouse_callback(
         return
 
     action = parts[2]
+    if action == "noop":
+        await query.answer()
+        return
+
     clubhouse_manager = get_clubhouse_manager(context)
     collection_manager = get_collection_manager(context)
 
     if action == "view":
-        squad = await clubhouse_manager.get_squad(clicker.id)
+        squad, profile, perks, errs = await _load_rich_squad_context(context, clicker.id)
         try:
             await query.edit_message_text(
-                _format_squad_text(squad),
+                _format_squad_text(squad, profile=profile, perks=perks, league_errors=errs),
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_squad_keyboard(clicker.id),
             )
         except BadRequest:
             pass
         await query.answer()
+        return
+
+    if action == "order":
+        squad = await clubhouse_manager.get_squad(clicker.id)
+        await _show_xi_order_picker(query, clicker.id, squad)
+        await query.answer()
+        return
+
+    if action == "mv" and len(parts) == 5 and parts[3].isdigit() and parts[4] in {"up", "dn"}:
+        idx = int(parts[3])
+        direction = "up" if parts[4] == "up" else "down"
+        try:
+            squad = await clubhouse_manager.move_xi_slot(
+                clicker.id, from_index=idx, direction=direction
+            )
+        except ClubhouseError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+        await _show_xi_order_picker(query, clicker.id, squad)
+        await query.answer("Order updated!")
+        return
+
+    if action == "stad":
+        profile = await clubhouse_manager.get_profile(clicker.id)
+        await _show_stadium_picker(query, clicker.id, profile)
+        await query.answer()
+        return
+
+    if action == "setstad" and len(parts) == 4:
+        try:
+            profile = await clubhouse_manager.set_home_stadium(
+                clicker.id, parts[3], username=clicker.username or clicker.full_name
+            )
+        except ClubhouseError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+        await _show_stadium_picker(query, clicker.id, profile)
+        await query.answer(f"Home ground: {profile.stadium_meta['name']}")
         return
 
     if action == "pick" and len(parts) == 5 and parts[3] in {"xi", "impact", "sub"}:
@@ -364,10 +514,11 @@ async def clubhouse_callback(
         return
 
     if action == "clear":
-        updated = await clubhouse_manager.clear_squad(clicker.id)
+        await clubhouse_manager.clear_squad(clicker.id)
+        squad, profile, perks, errs = await _load_rich_squad_context(context, clicker.id)
         try:
             await query.edit_message_text(
-                _format_squad_text(updated),
+                _format_squad_text(squad, profile=profile, perks=perks, league_errors=errs),
                 parse_mode=ParseMode.HTML,
                 reply_markup=_build_squad_keyboard(clicker.id),
             )
