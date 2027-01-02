@@ -84,6 +84,27 @@ CREATE TABLE IF NOT EXISTS active_spawns (
 );
 CREATE INDEX IF NOT EXISTS idx_active_spawns_chat
     ON active_spawns (chat_id, claimed, expires_at);
+
+CREATE TABLE IF NOT EXISTS pending_searches (
+    search_id VARCHAR(32) PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    user_mention TEXT,
+    username VARCHAR(120),
+    role_filter VARCHAR(32) NOT NULL,
+    reply_to_message_id BIGINT,
+    status VARCHAR(24) NOT NULL DEFAULT 'pending',
+    outcome VARCHAR(24),
+    offered_cards JSONB NOT NULL DEFAULT '[]'::jsonb,
+    chosen_index INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    complete_at TIMESTAMPTZ NOT NULL,
+    completed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_pending_searches_due
+    ON pending_searches (status, complete_at);
+CREATE INDEX IF NOT EXISTS idx_pending_searches_user
+    ON pending_searches (user_id, status);
 """
 
 

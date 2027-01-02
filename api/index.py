@@ -125,6 +125,17 @@ async def health_check() -> JSONResponse:
                 status_code=503,
                 content={"status": "degraded", "database": "error"},
             )
+    if cfg.telegram_bot_token and cfg.effective_bot_mode == "webhook":
+        async def _flush_due() -> None:
+            try:
+                from handlers.search import process_due_searches
+
+                tg_app = await _get_initialized_app(cfg, db)
+                await process_due_searches(tg_app)
+            except Exception as exc:
+                logger.debug("Health wakeup search flush skipped: %s", exc)
+
+        asyncio.create_task(_flush_due())
     return JSONResponse(
         content={
             "status": "ok",
@@ -135,6 +146,20 @@ async def health_check() -> JSONResponse:
             "webapp_endpoint": "/webapp",
         }
     )
+
+
+@app.get("/api/cron/searches")
+async def cron_process_searches() -> JSONResponse:
+    """Flush any completed 1-hour `/search` jobs on demand (useful for external cron/ping)."""
+    cfg = Settings.from_env()
+    if not cfg.telegram_bot_token:
+        raise HTTPException(status_code=500, detail="TELEGRAM_BOT_TOKEN not configured.")
+    from handlers.search import process_due_searches
+
+    db = _get_db(cfg)
+    tg_app = await _get_initialized_app(cfg, db)
+    delivered = await process_due_searches(tg_app)
+    return JSONResponse(content={"ok": True, "delivered": delivered})
 
 
 @app.post("/api/webhook")
@@ -642,7 +667,7 @@ _WEBAPP_HTML = """<!doctype html>
         empty.className = "empty";
         empty.textContent = allCards.length
           ? "No cards match this filter."
-          : "Your vault is empty. Chat in groups to trigger spawns (30 personal / 100 GC) and claim cards!";
+          : "Your vault is empty. Use /search or chat in groups for 100-message drops to claim cards!";
         cardsEl.appendChild(empty);
         return;
       }

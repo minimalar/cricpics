@@ -145,6 +145,7 @@ async def send_inspect_card(
                 photo=image_url,
                 caption=inspect_text,
                 parse_mode=ParseMode.HTML,
+                has_spoiler=True,
                 reply_to_message_id=reply_to_message_id,
             )
             return
@@ -165,6 +166,7 @@ async def send_inspect_card(
                         photo=bio,
                         caption=inspect_text,
                         parse_mode=ParseMode.HTML,
+                        has_spoiler=True,
                         reply_to_message_id=reply_to_message_id,
                     )
                     return

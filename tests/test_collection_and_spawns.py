@@ -146,7 +146,7 @@ async def test_flex_enforces_per_format_ownership_and_mycards_works(tmp_path: Pa
     assert "don't own" in denied_msg.reply_text.call_args.args[0]
     ctx.bot.send_photo.assert_not_called()
 
-    # Grant ONLY ODI to owner_user -> /flex Virat Kohli shows ODI directly (no TEST/IPL buttons)
+    # Grant ONLY ODI to owner_user -> /flex Virat Kohli shows ODI directly (with spoiler)
     await cm.grant_card(owner_user.id, "Virat Kohli", "odi")
     one_msg = SimpleNamespace(chat_id=1, message_id=2, reply_text=AsyncMock())
     await flex_command(
@@ -155,6 +155,7 @@ async def test_flex_enforces_per_format_ownership_and_mycards_works(tmp_path: Pa
     )
     ctx.bot.send_photo.assert_awaited_once()
     assert "FORMAT:</b> ODI" in ctx.bot.send_photo.call_args.kwargs["caption"]
+    assert ctx.bot.send_photo.call_args.kwargs.get("has_spoiler") is True
 
     # Grant IPL too -> /flex Virat Kohli shows [ODI] [IPL] only (not TEST)
     ctx.bot.send_photo.reset_mock()
@@ -243,7 +244,7 @@ async def test_flex_enforces_per_format_ownership_and_mycards_works(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_group_only_spawn_thresholds_and_claiming_modes(tmp_path: Path) -> None:
-    # Use 3-user / 5-gc thresholds for fast counter verification, and test default 30/100 config separately
+    # Personal 30-msg spawns were removed; only GC 100-msg threshold triggers open group drops.
     ctx = _build_ctx(tmp_path, user_threshold=3, gc_threshold=5)
     dm: DatasetManager = ctx.bot_data["dataset_manager"]
     sm: SpawnManager = ctx.bot_data["spawn_manager"]
@@ -271,9 +272,9 @@ async def test_group_only_spawn_thresholds_and_claiming_modes(tmp_path: Path) ->
     assert sm.get_counts(101, 101) == (0, 0)
     ctx.bot.send_photo.assert_not_called()
 
-    # 2. Group messages trigger personal spawn at user1's 3rd message (locked to user1)
+    # 2. Exceeding old user_threshold (4 msgs by user1 < gc_threshold=5) does NOT trigger personal spawn
     gc_chat = SimpleNamespace(id=-10099, type=ChatType.SUPERGROUP)
-    for _ in range(3):
+    for _ in range(4):
         await group_message_tracker(
             SimpleNamespace(
                 effective_chat=gc_chat,
@@ -282,91 +283,63 @@ async def test_group_only_spawn_thresholds_and_claiming_modes(tmp_path: Path) ->
             ),
             ctx,
         )
+    ctx.bot.send_photo.assert_not_called()
+    assert sm.get_active_spawns(-10099) == []
+
+    # 3. 5th group message triggers open GC spawn with spoiler image!
+    await group_message_tracker(
+        SimpleNamespace(
+            effective_chat=gc_chat,
+            effective_user=user2,
+            effective_message=SimpleNamespace(text="chatting"),
+        ),
+        ctx,
+    )
     assert ctx.bot.send_photo.await_count == 1
-    personal_spawns = sm.get_active_spawns(-10099)
-    assert len(personal_spawns) == 1
-    p_spawn = personal_spawns[0]
-    assert p_spawn.allowed_user_id == 101
+    assert ctx.bot.send_photo.call_args.kwargs.get("has_spoiler") is True
+    gc_spawns = sm.get_active_spawns(-10099)
+    assert len(gc_spawns) == 1
+    g_spawn = gc_spawns[0]
+    assert g_spawn.allowed_user_id is None
 
-    # User2 CANNOT steal user1's personal spawn!
-    if p_spawn.mode == "options":
-        other_click = SimpleNamespace(
-            id="spn-steal",
-            data=f"spn:{p_spawn.spawn_id}:{p_spawn.correct_index}",
-            from_user=user2,
-            message=SimpleNamespace(chat_id=-10099, message_id=50, photo=[1]),
-            answer=AsyncMock(),
-        )
-        await spawn_option_callback(SimpleNamespace(callback_query=other_click), ctx)
-        assert "personal card drop" in other_click.answer.call_args.args[0].casefold()
-        assert not p_spawn.claimed
-
-        # User1 clicks correct option -> wins!
+    if g_spawn.mode == "options":
         win_click = SimpleNamespace(
             id="spn-win",
-            data=f"spn:{p_spawn.spawn_id}:{p_spawn.correct_index}",
+            data=f"spn:{g_spawn.spawn_id}:{g_spawn.correct_index}",
             from_user=user1,
             message=SimpleNamespace(chat_id=-10099, message_id=50, photo=[1]),
             answer=AsyncMock(),
             edit_message_caption=AsyncMock(),
         )
         await spawn_option_callback(SimpleNamespace(callback_query=win_click), ctx)
-        assert p_spawn.claimed and p_spawn.claimed_by == 101
+        assert g_spawn.claimed and g_spawn.claimed_by == 101
     else:
-        ctx.args = p_spawn.player_name.split()
-        steal_msg = SimpleNamespace(chat_id=-10099, reply_text=AsyncMock())
-        await win_command(
-            SimpleNamespace(effective_chat=gc_chat, effective_user=user2, effective_message=steal_msg),
-            ctx,
-        )
-        assert "personal spawn for another user" in steal_msg.reply_text.call_args.args[0]
-
+        ctx.args = g_spawn.player_name.split()
         win_msg = SimpleNamespace(chat_id=-10099, reply_text=AsyncMock())
         await win_command(
             SimpleNamespace(effective_chat=gc_chat, effective_user=user1, effective_message=win_msg),
             ctx,
         )
-        assert p_spawn.claimed and p_spawn.claimed_by == 101
+        assert g_spawn.claimed and g_spawn.claimed_by == 101
 
-    assert await cm.user_owns_player(101, p_spawn.player_name)
-
-    # 3. User2 sends 2 messages -> GC hits 5th total message -> open GC spawn triggers!
-    ctx.bot.send_photo.reset_mock()
-    for _ in range(2):
-        await group_message_tracker(
-            SimpleNamespace(
-                effective_chat=gc_chat,
-                effective_user=user2,
-                effective_message=SimpleNamespace(text="chatting"),
-            ),
-            ctx,
-        )
-    assert ctx.bot.send_photo.await_count == 1
-    gc_spawns = [s for s in sm.get_active_spawns(-10099) if s.allowed_user_id is None]
-    assert len(gc_spawns) == 1
+    assert await cm.user_owns_player(101, g_spawn.player_name)
 
 
 @pytest.mark.asyncio
-async def test_default_thresholds_30_user_and_100_gc(tmp_path: Path) -> None:
+async def test_default_threshold_100_gc_no_personal_spawn(tmp_path: Path) -> None:
     cfg = Settings.from_env(tmp_path / "nonexistent.env")
-    assert cfg.user_spawn_threshold == 30
     assert cfg.gc_spawn_threshold == 100
 
     sm = SpawnManager(
         user_threshold=cfg.user_spawn_threshold,
         gc_threshold=cfg.gc_spawn_threshold,
     )
-    # 29 messages by user 1 -> no trigger yet; 30th -> personal trigger
-    for i in range(29):
+    # 99 messages even from one user must NOT trigger any personal spawn
+    for _ in range(99):
         assert await sm.record_group_message(-500, 1) == []
-    t30 = await sm.record_group_message(-500, 1)
-    assert [t.kind for t in t30] == ["personal"]
 
-    # Continue with other users until total GC reaches 100 (70 more messages)
-    for i in range(69):
-        uid = 1000 + i  # distinct users so personal 30 isn't hit
-        assert await sm.record_group_message(-500, uid) == []
-    t100 = await sm.record_group_message(-500, 9999)
+    # 100th message triggers only the GC spawn
+    t100 = await sm.record_group_message(-500, 1)
     assert [t.kind for t in t100] == ["gc"]
 
 

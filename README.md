@@ -126,13 +126,15 @@ Because both Vercel and Wispbyte connect to the same **Aiven PostgreSQL** databa
 - `/start` — Welcome message and command guide
 - `/flex <player name>` — View a player's flex card (only for cards you own)
 - `/mycards [format]` — View all cards in your collection
+- `/search <wicketkeeper|bowler|batter|all rounder>` — Start a 1-hour search for a card by role (may return 1 card, 2 cards to choose from, or not found)
 - `/win <cricketer name>` — Claim an active group card drop
 - `/players [format]` — Browse registered players across formats
 - `/addplayer` — Owner & promoted-admin registration by sending a player photo with a structured caption
 - `/editplayer` — Owner & promoted-admin command to update a player's image and/or specific stats
+- `/removeplayer <player> [format|ALL]` — Owner & promoted-admin command to remove a player record
 - `/inspect <player name>` — Owner & promoted-admin lookup showing stored numeric ratings and image URL
 - `/givecard <player> [format|ALL]` — Owner & admin command to grant cards for testing
-- `/testspawn [personal|gc] [options|win]` — Owner & admin command to trigger a test drop in a group
+- `/testspawn [gc] [options|win]` — Owner & admin command to trigger a test drop in a group
 - `/promote <user_id>` (or reply to message) — Owner-only command to grant `/addplayer` access
 - `/demote <user_id|@username>` (or reply to message) — Owner-only command to revoke admin access
 - `/admins` — List the bot owner and promoted administrators

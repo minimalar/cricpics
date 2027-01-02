@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 import asyncio
 import logging
 import signal
@@ -38,6 +39,12 @@ from handlers.inspect import (
     inspect_suggestion_callback,
 )
 from handlers.players import players_command, players_filter_callback
+from handlers.removeplayer import removeplayer_callback, removeplayer_command
+from handlers.search import (
+    process_due_searches,
+    search_choice_callback,
+    search_command,
+)
 from handlers.spawn import (
     group_message_tracker,
     spawn_option_callback,
@@ -50,6 +57,7 @@ from services.collection_manager import CollectionManager
 from services.database import PostgresDatabase
 from services.dataset_manager import DatasetManager
 from services.github_upload import GitHubUploader
+from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
 
 logger = logging.getLogger(__name__)
@@ -59,10 +67,12 @@ BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("start", "Welcome message and bot guide"),
     BotCommand("flex", "View a flex card you own"),
     BotCommand("mycards", "View all cards in your collection"),
+    BotCommand("search", "Search 1 hour for a card by role"),
     BotCommand("win", "Claim an active group card drop"),
     BotCommand("players", "Browse registered players and formats"),
     BotCommand("addplayer", "Register a new player (admins only)"),
     BotCommand("editplayer", "Update player image or stats (admins only)"),
+    BotCommand("removeplayer", "Remove a player from dataset (admins only)"),
     BotCommand("inspect", "Inspect stored player ratings (admins only)"),
     BotCommand("givecard", "Grant a card for testing (admins only)"),
     BotCommand("testspawn", "Trigger a test drop in a group (admins only)"),
@@ -72,8 +82,33 @@ BOT_COMMANDS: tuple[BotCommand, ...] = (
 )
 
 
+async def _search_worker_loop(
+    app_or_getter: Application | Callable[[], Awaitable[Application]],
+    stop_event: asyncio.Event | None = None,
+) -> None:
+    """Periodically check and deliver completed 1-hour `/search` jobs."""
+    await asyncio.sleep(3.0)
+    while stop_event is None or not stop_event.is_set():
+        try:
+            target_app = (
+                await app_or_getter() if callable(app_or_getter) else app_or_getter
+            )
+            await process_due_searches(target_app)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Background search worker iteration failed: %s", exc)
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=20.0)
+            except asyncio.TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(20.0)
+
+
 async def _post_init(application: Application) -> None:
-    """Publish Telegram bot slash commands and optional Web App menu button."""
+    """Publish Telegram bot slash commands, Web App menu button, and search worker."""
     await application.bot.set_my_commands(list(BOT_COMMANDS))
     cfg = application.bot_data.get("settings")
     webapp_url = cfg.webapp_url if isinstance(cfg, Settings) else ""
@@ -88,6 +123,22 @@ async def _post_init(application: Application) -> None:
             await application.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     except Exception as exc:
         logger.warning("Could not update chat menu button: %s", exc)
+
+    if "search_worker_task" not in application.bot_data:
+        application.bot_data["search_worker_task"] = asyncio.create_task(
+            _search_worker_loop(application)
+        )
+
+
+async def _post_shutdown(application: Application) -> None:
+    """Cancel background tasks cleanly when the bot shuts down."""
+    task = application.bot_data.pop("search_worker_task", None)
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -141,6 +192,12 @@ def build_application(
         db=active_db,
     )
 
+    search_manager = SearchManager(
+        duration_seconds=cfg.search_duration_seconds,
+        db=active_db,
+    )
+    search_manager.ensure_initialized()
+
     github_uploader = GitHubUploader(app_settings=cfg)
 
     builder = (
@@ -154,7 +211,7 @@ def build_application(
     if serverless:
         builder = builder.updater(None)
     else:
-        builder = builder.post_init(_post_init)
+        builder = builder.post_init(_post_init).post_shutdown(_post_shutdown)
 
     application = builder.build()
 
@@ -165,6 +222,7 @@ def build_application(
     application.bot_data["admin_manager"] = admin_manager
     application.bot_data["collection_manager"] = collection_manager
     application.bot_data["spawn_manager"] = spawn_manager
+    application.bot_data["search_manager"] = search_manager
     application.bot_data["github_uploader"] = github_uploader
     application.bot_data["callback_dedup"] = CallbackDeduplicator()
 
@@ -173,8 +231,10 @@ def build_application(
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("flex", flex_command))
     application.add_handler(CommandHandler("mycards", mycards_command))
+    application.add_handler(CommandHandler("search", search_command))
     application.add_handler(CommandHandler("win", win_command))
     application.add_handler(CommandHandler("players", players_command))
+    application.add_handler(CommandHandler("removeplayer", removeplayer_command))
     application.add_handler(CommandHandler("inspect", inspect_command))
     application.add_handler(CommandHandler("givecard", givecard_command))
     application.add_handler(CommandHandler("testspawn", testspawn_command))
@@ -214,6 +274,17 @@ def build_application(
     application.add_handler(
         CallbackQueryHandler(
             spawn_option_callback, pattern=r"^spn:[0-9a-f]{10}:\d+$"
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            removeplayer_callback,
+            pattern=r"^rmp:\d+:(odi|test|t20|ipl|all|cancel):[0-9a-f]{12}$",
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            search_choice_callback, pattern=r"^srch:[0-9a-f]{12}:[01]$"
         )
     )
     application.add_handler(build_addplayer_conversation_handler())
@@ -300,6 +371,7 @@ async def _run_polling_and_web(application: Application, cfg: Settings) -> None:
                     web_task.cancel()
             if application.updater is not None and application.updater.running:
                 await application.updater.stop()
+            await _post_shutdown(application)
             if application.running:
                 await application.stop()
 
@@ -383,14 +455,27 @@ async def _run_render_webhook_server(cfg: Settings) -> None:
 
     async def _boot_telegram_webhook() -> None:
         try:
-            await _get_initialized_app(cfg, active_db)
+            tg_app = await _get_initialized_app(cfg, active_db)
+            application_ref["app"] = tg_app
         except Exception as exc:
             logger.warning("Pre-warming webhook bot app failed: %s", exc)
         await _configure_webhook_on_boot(cfg)
 
+    application_ref: dict[str, Application] = {}
+
+    async def _get_webhook_app() -> Application:
+        cached_app = application_ref.get("app")
+        if cached_app is None:
+            cached_app = await _get_initialized_app(cfg, active_db)
+            application_ref["app"] = cached_app
+        return cached_app
+
     stop_task = asyncio.create_task(stop_event.wait())
     web_task = asyncio.create_task(server.serve())
     hook_task = asyncio.create_task(_boot_telegram_webhook())
+    search_task = asyncio.create_task(
+        _search_worker_loop(_get_webhook_app, stop_event=stop_event)
+    )
     logger.info(
         "Render webhook & WebApp server listening on 0.0.0.0:%d (/api/webhook, /webapp, /api/health)",
         port,
@@ -408,6 +493,7 @@ async def _run_render_webhook_server(cfg: Settings) -> None:
     finally:
         stop_task.cancel()
         hook_task.cancel()
+        search_task.cancel()
         server.should_exit = True
         try:
             await asyncio.wait_for(web_task, timeout=5.0)

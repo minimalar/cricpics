@@ -283,6 +283,39 @@ class DatasetManager:
         except psycopg.Error as exc:
             raise DatasetError(f"Failed updating player in DB: {exc}") from exc
 
+    def _pg_remove_player(
+        self, normalized: str, target_key: str, player_name: str
+    ) -> dict[str, Any]:
+        assert self.db is not None
+        try:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        DELETE FROM players
+                        WHERE format = %s AND name_key = %s
+                        RETURNING name, image, batting_positions, bowling, wicketkeeping, fielding
+                        """,
+                        (normalized, target_key),
+                    )
+                    row = cur.fetchone()
+                if row is None:
+                    raise PlayerNotFoundError(
+                        f"Player '{player_name}' was not found in {normalized.upper()}."
+                    )
+                conn.commit()
+            removed = _row_to_player_record(row)
+            logger.info(
+                "Removed player '%s' (%s) from PostgreSQL",
+                removed["name"],
+                normalized.upper(),
+            )
+            return removed
+        except PlayerNotFoundError:
+            raise
+        except psycopg.Error as exc:
+            raise DatasetError(f"Failed removing player from DB: {exc}") from exc
+
     async def read_players(self, fmt: str) -> list[dict[str, Any]]:
         """Read all player records for a given format."""
         normalized = normalize_format(fmt)
@@ -388,3 +421,40 @@ class DatasetManager:
                 path.name,
             )
             return copy.deepcopy(validated)
+
+    async def remove_player(self, fmt: str, player_name: str) -> dict[str, Any]:
+        """Remove a player's record from `fmt` and return a copy of the removed record."""
+        normalized = normalize_format(fmt)
+        target_key = canonical_name_key(player_name)
+        if self.db is not None:
+            return await asyncio.to_thread(
+                self._pg_remove_player, normalized, target_key, player_name
+            )
+
+        path = self.get_dataset_path(normalized)
+        async with self._locks[normalized]:
+            players = read_json_file(path)
+            removed_record: dict[str, Any] | None = None
+            remaining: list[dict[str, Any]] = []
+            for existing in players:
+                if (
+                    removed_record is None
+                    and canonical_name_key(str(existing.get("name", ""))) == target_key
+                ):
+                    removed_record = copy.deepcopy(existing)
+                else:
+                    remaining.append(existing)
+
+            if removed_record is None:
+                raise PlayerNotFoundError(
+                    f"Player '{player_name}' was not found in {normalized.upper()}."
+                )
+
+            write_json_atomic(path, remaining)
+            logger.info(
+                "Removed player '%s' from %s (%d remaining records)",
+                removed_record["name"],
+                path.name,
+                len(remaining),
+            )
+            return removed_record

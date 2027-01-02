@@ -144,6 +144,7 @@ async def send_flex_card(
                 photo=image_url,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
+                has_spoiler=True,
                 reply_to_message_id=reply_to_message_id,
             )
             return
@@ -164,6 +165,7 @@ async def send_flex_card(
                         photo=bio,
                         caption=caption,
                         parse_mode=ParseMode.HTML,
+                        has_spoiler=True,
                         reply_to_message_id=reply_to_message_id,
                     )
                     return

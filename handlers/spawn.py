@@ -130,6 +130,7 @@ async def send_spawn_message(
                 photo=image_url,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
+                has_spoiler=True,
                 reply_markup=reply_markup,
             )
             return
@@ -145,6 +146,7 @@ async def send_spawn_message(
                         photo=bio,
                         caption=caption,
                         parse_mode=ParseMode.HTML,
+                        has_spoiler=True,
                         reply_markup=reply_markup,
                     )
                     return
@@ -162,7 +164,7 @@ async def send_spawn_message(
 async def group_message_tracker(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """Track non-command group messages and trigger 30-user & 100-GC card spawns."""
+    """Track non-command group messages and trigger 100-message GC card spawns."""
     if not _is_group_chat(update):
         return
     message = update.effective_message

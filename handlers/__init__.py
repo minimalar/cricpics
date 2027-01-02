@@ -16,6 +16,7 @@ from services.collection_manager import CollectionManager
 from services.database import PostgresDatabase
 from services.dataset_manager import DatasetManager
 from services.github_upload import GitHubUploader
+from services.search_manager import SearchManager
 from services.spawn_manager import SpawnManager
 
 
@@ -185,4 +186,19 @@ def get_spawn_manager(context: ContextTypes.DEFAULT_TYPE) -> SpawnManager:
             db=db,
         )
         context.bot_data["spawn_manager"] = manager
+    return manager
+
+
+def get_search_manager(context: ContextTypes.DEFAULT_TYPE) -> SearchManager:
+    """Retrieve shared `SearchManager` from bot_data or lazily initialize one."""
+    manager = context.bot_data.get("search_manager")
+    if manager is None:
+        cfg = get_settings(context)
+        db = get_database(context)
+        manager = SearchManager(
+            duration_seconds=cfg.search_duration_seconds,
+            db=db,
+        )
+        manager.ensure_initialized()
+        context.bot_data["search_manager"] = manager
     return manager

@@ -90,28 +90,10 @@ class SpawnManager:
     def _pg_record_group_message(self, chat_id: int, user_id: int) -> list[SpawnTrigger]:
         assert self.db is not None
         triggers: list[SpawnTrigger] = []
-        initial_user = 0 if self.user_threshold <= 1 else 1
         initial_gc = 0 if self.gc_threshold <= 1 else 1
 
         with self.db.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO spawn_user_counters (chat_id, user_id, msg_count)
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (chat_id, user_id) DO UPDATE SET
-                        msg_count = CASE
-                            WHEN spawn_user_counters.msg_count + 1 >= %s THEN 0
-                            ELSE spawn_user_counters.msg_count + 1
-                        END
-                    RETURNING msg_count
-                    """,
-                    (chat_id, user_id, initial_user, self.user_threshold),
-                )
-                u_val = int(cur.fetchone()[0])
-                if u_val == 0:
-                    triggers.append(SpawnTrigger(kind="personal", allowed_user_id=user_id))
-
                 cur.execute(
                     """
                     INSERT INTO spawn_group_counters (chat_id, msg_count)
@@ -132,20 +114,12 @@ class SpawnManager:
         return triggers
 
     async def record_group_message(self, chat_id: int, user_id: int) -> list[SpawnTrigger]:
-        """Increment user & group message counters and return any triggered spawns."""
+        """Increment group message counter and return a GC spawn trigger every `gc_threshold` messages."""
         if self.db is not None:
             return await asyncio.to_thread(self._pg_record_group_message, chat_id, user_id)
 
         triggers: list[SpawnTrigger] = []
         async with self._counter_lock:
-            u_key = (chat_id, user_id)
-            u_next = self._user_counts.get(u_key, 0) + 1
-            if u_next >= self.user_threshold:
-                self._user_counts[u_key] = 0
-                triggers.append(SpawnTrigger(kind="personal", allowed_user_id=user_id))
-            else:
-                self._user_counts[u_key] = u_next
-
             gc_next = self._gc_counts.get(chat_id, 0) + 1
             if gc_next >= self.gc_threshold:
                 self._gc_counts[chat_id] = 0

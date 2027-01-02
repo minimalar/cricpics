@@ -142,6 +142,7 @@ class Settings:
     gc_spawn_threshold: int = 100
     spawn_options_count: int = 4
     spawn_timeout_seconds: int = 300
+    search_duration_seconds: int = 3600
     log_level: str = "INFO"
 
     @property
@@ -250,6 +251,9 @@ class Settings:
             ),
             spawn_timeout_seconds=_parse_int_env(
                 "SPAWN_TIMEOUT_SECONDS", 300, min_value=30, max_value=86400
+            ),
+            search_duration_seconds=_parse_int_env(
+                "SEARCH_DURATION_SECONDS", 3600, min_value=0, max_value=86400
             ),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         )
