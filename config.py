@@ -105,12 +105,13 @@ def _parse_optional_int_env(name: str) -> int | None:
 
 @dataclass(frozen=True)
 class ThresholdConfig:
-    """Configurable suitability thresholds (0-100) for role & capability detection."""
+    """Configurable suitability & role thresholds (0-100) for capability detection."""
 
     batting_suitability: int = 60
     bowling_suitability: int = 60
     wicketkeeping_suitability: int = 60
     fielding_suitability: int = 60
+    allrounder_threshold: int = 80
     allrounder_balance_tolerance: int = 0
 
 
@@ -173,6 +174,7 @@ class Settings:
             bowling_suitability=_parse_int_env("BOWLING_SUITABILITY_THRESHOLD", 60),
             wicketkeeping_suitability=_parse_int_env("WICKETKEEPING_SUITABILITY_THRESHOLD", 60),
             fielding_suitability=_parse_int_env("FIELDING_SUITABILITY_THRESHOLD", 60),
+            allrounder_threshold=_parse_int_env("ALLROUNDER_THRESHOLD", 80),
             allrounder_balance_tolerance=_parse_int_env(
                 "ALLROUNDER_BALANCE_TOLERANCE", 0, min_value=0, max_value=50
             ),

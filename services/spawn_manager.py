@@ -13,6 +13,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from config import SUPPORTED_FORMATS
+from services.player_search import matches_win_guess
 from utils.validators import canonical_name_key, normalize_name
 
 if TYPE_CHECKING:
@@ -457,7 +458,6 @@ class SpawnManager:
 
     def _pg_try_claim_win(self, chat_id: int, user_id: int, guess: str) -> ClaimOutcome:
         assert self.db is not None
-        guess_key = canonical_name_key(guess)
         with self.db.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -495,7 +495,7 @@ class SpawnManager:
 
                 eligible_win.sort(key=lambda s: 0 if s.allowed_user_id == user_id else 1)
                 for spawn in eligible_win:
-                    if canonical_name_key(spawn.player_name) != guess_key:
+                    if not matches_win_guess(guess, spawn.player_name):
                         continue
                     cur.execute(
                         "UPDATE active_spawns SET claimed = TRUE, claimed_by = %s WHERE spawn_id = %s",
@@ -532,9 +532,8 @@ class SpawnManager:
             return ClaimOutcome(status="wrong_mode")
 
         eligible_win.sort(key=lambda s: (0 if s.allowed_user_id == user_id else 1, -s.created_at))
-        guess_key = canonical_name_key(guess)
         for spawn in eligible_win:
-            if canonical_name_key(spawn.player_name) != guess_key:
+            if not matches_win_guess(guess, spawn.player_name):
                 continue
             async with spawn.lock:
                 if spawn.claimed:

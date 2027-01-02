@@ -63,7 +63,7 @@ def test_batting_and_bowling_and_balanced_allrounders() -> None:
         name="Hardik Pandya",
         batting={"5": 80, "6": 90, "7": 75},
         arm="right-arm",
-        styles={"medium-fast": 75},
+        styles={"medium-fast": 82},
     )
     pandya_analysis = analyze_player(pandya)
     assert pandya_analysis.role == "Batting All-Rounder"
@@ -71,15 +71,42 @@ def test_batting_and_bowling_and_balanced_allrounders() -> None:
     assert pandya_analysis.primary_batting_position == 6
     assert pandya_analysis.suitable_bowling_styles == ["Right-arm medium-fast"]
 
+    # Batting >= 80 with bowling < 80 -> Batter (NOT All-Rounder)
+    batter_only = _make_player(
+        name="Not Allrounder Batter",
+        batting={"6": 90},
+        arm="right-arm",
+        styles={"medium-fast": 79},
+    )
+    assert analyze_player(batter_only).role == "Batter"
+
     jadeja = _make_player(
         name="Ravindra Jadeja",
-        batting={"6": 70, "7": 75},
+        batting={"6": 70, "7": 80},
         arm="left-arm",
         styles={"left-arm orthodox": 92},
     )
     jadeja_analysis = analyze_player(jadeja)
     assert jadeja_analysis.role == "Bowling All-Rounder"
     assert jadeja_analysis.suitable_bowling_styles == ["Left-arm orthodox"]
+
+    # Bowling >= 80 with batting < 80 -> Bowler (NOT All-Rounder)
+    bowler_only = _make_player(
+        name="Not Allrounder Bowler",
+        batting={"7": 79},
+        arm="left-arm",
+        styles={"left-arm orthodox": 92},
+    )
+    assert analyze_player(bowler_only).role == "Bowler"
+
+    # Both < 80 -> never All-Rounder
+    sub80_both = _make_player(
+        name="Sub80 Both",
+        batting={"5": 75},
+        arm="right-arm",
+        styles={"off-spin": 75},
+    )
+    assert analyze_player(sub80_both).role == "Batter"
 
     balanced = _make_player(
         name="Balanced Allrounder",
@@ -115,9 +142,17 @@ def test_wicketkeeper_role_combinations() -> None:
         wicketkeeping=85,
         batting={"4": 80},
         arm="right-arm",
-        styles={"leg-spin": 78},
+        styles={"leg-spin": 82},
     )
     assert analyze_player(wk_ar).role == "Wicketkeeper All-Rounder"
+
+    wk_bat_only = _make_player(
+        wicketkeeping=85,
+        batting={"4": 82},
+        arm="right-arm",
+        styles={"leg-spin": 78},
+    )
+    assert analyze_player(wk_bat_only).role == "Wicketkeeper-Batter"
 
 
 def test_pure_bowler_and_all_twelve_bowling_styles() -> None:
@@ -165,7 +200,11 @@ def test_configurable_thresholds_control_detection() -> None:
     assert strict_res.suitable_batting_positions == []
     assert strict_res.role == "Specialist Fielder"
 
-    lenient = ThresholdConfig(batting_suitability=50, bowling_suitability=55)
+    lenient = ThresholdConfig(
+        batting_suitability=50,
+        bowling_suitability=55,
+        allrounder_threshold=55,
+    )
     lenient_res = analyze_player(player, thresholds=lenient)
     assert lenient_res.suitable_batting_positions == [3, 4]
     assert lenient_res.suitable_bowling_styles == ["Left-arm wrist spin (chinaman)"]

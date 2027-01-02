@@ -85,6 +85,34 @@ def compute_name_similarity(query: str, candidate: str) -> float:
     return max(full_ratio, compact_ratio, sub_score, token_score)
 
 
+def matches_win_guess(guess: str, player_name: str) -> bool:
+    """Return True if a `/win` guess matches the full name or a half/partial player name."""
+    q_clean = _clean_for_fuzzy(guess)
+    c_clean = _clean_for_fuzzy(player_name)
+
+    if len(q_clean) < 2 or not c_clean:
+        return False
+
+    if q_clean == c_clean or q_clean.replace(" ", "") == c_clean.replace(" ", ""):
+        return True
+
+    q_tokens = q_clean.split()
+    c_tokens = c_clean.split()
+
+    if len(q_tokens) == 1:
+        qt = q_tokens[0]
+        if qt in c_tokens:
+            return True
+        if len(qt) >= 4:
+            if any(ct.startswith(qt) for ct in c_tokens):
+                return True
+            if any(SequenceMatcher(None, qt, ct).ratio() >= 0.78 for ct in c_tokens):
+                return True
+        return False
+
+    return compute_name_similarity(q_clean, c_clean) >= 0.75
+
+
 def search_player_across_formats(
     datasets: dict[str, list[dict[str, Any]]],
     query: str,

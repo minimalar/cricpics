@@ -437,6 +437,25 @@ async def test_win_and_options_race_and_admin_givecard_testspawn(tmp_path: Path)
     assert win_spawn.claimed and win_spawn.claimed_by == non_admin.id
     assert "won" in right_msg.reply_text.call_args.args[0].casefold()
 
+    # Half-name /win guess also wins!
+    await dm.add_player("odi", _player("Josh Hazlewood"))
+    datasets_hz = {"odi": [_player("Josh Hazlewood")], "test": [], "t20": [], "ipl": []}
+    hz_spawn = sm.create_spawn(
+        chat_id=-10077,
+        datasets=datasets_hz,
+        allowed_user_id=None,
+        mode="win",
+    )
+    assert hz_spawn is not None
+    ctx.args = ["josh"]
+    half_win_msg = SimpleNamespace(chat_id=-10077, reply_text=AsyncMock())
+    await win_command(
+        SimpleNamespace(effective_chat=gc_chat, effective_user=non_admin, effective_message=half_win_msg),
+        ctx,
+    )
+    assert hz_spawn.claimed and hz_spawn.claimed_by == non_admin.id
+    assert "Josh Hazlewood" in half_win_msg.reply_text.call_args.args[0]
+
     # Open GC options mode: wrong option locks user out of guessing again on that drop
     datasets = await dm.read_all_formats()
     opt_spawn = sm.create_spawn(

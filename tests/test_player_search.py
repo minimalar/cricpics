@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from services.player_search import (
     find_player_by_callback_key,
+    matches_win_guess,
     player_callback_key,
     search_player_across_formats,
 )
@@ -82,3 +83,15 @@ def test_callback_key_compact_and_reversible() -> None:
     name, matches = find_player_by_callback_key(datasets, key)
     assert name == "Virat Kohli"
     assert list(matches.keys()) == ["odi", "test", "ipl"]
+
+
+def test_matches_win_guess_half_and_fuzzy_names() -> None:
+    assert matches_win_guess("josh", "Josh Hazlewood")
+    assert matches_win_guess("hazlewood", "Josh Hazlewood")
+    assert matches_win_guess("josh hazelwood", "Josh Hazlewood")
+    assert matches_win_guess("kl", "KL Rahul")
+    assert matches_win_guess("kohli", "Virat Kohli")
+
+    assert not matches_win_guess("a", "Josh Hazlewood")
+    assert not matches_win_guess("rohit", "Virat Kohli")
+    assert not matches_win_guess("josh", "Mitchell Starc")

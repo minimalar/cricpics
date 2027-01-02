@@ -113,8 +113,30 @@ def analyze_player(
     wicketkeeping_rating = float(player.get("wicketkeeping", 0))
     fielding_rating = float(player.get("fielding", 0))
 
-    is_batter = max_batting >= cfg.batting_suitability
-    is_bowler = max_bowling >= cfg.bowling_suitability
+    ar_threshold = cfg.allrounder_threshold
+    has_bat_ar = max_batting >= ar_threshold
+    has_bowl_ar = max_bowling >= ar_threshold
+
+    if has_bat_ar and has_bowl_ar:
+        is_batter = True
+        is_bowler = True
+    elif has_bat_ar:
+        is_batter = True
+        is_bowler = False
+    elif has_bowl_ar:
+        is_batter = False
+        is_bowler = True
+    else:
+        bat_ok = max_batting >= cfg.batting_suitability
+        bowl_ok = max_bowling >= cfg.bowling_suitability
+        if bat_ok and bowl_ok:
+            # Neither capability reached 80, so classify by stronger specialty (never all-rounder).
+            is_batter = max_batting >= max_bowling
+            is_bowler = max_bowling > max_batting
+        else:
+            is_batter = bat_ok
+            is_bowler = bowl_ok
+
     is_wicketkeeper = wicketkeeping_rating >= cfg.wicketkeeping_suitability
 
     allrounder_subtype: str | None = None
